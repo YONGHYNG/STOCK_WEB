@@ -457,22 +457,81 @@ class ServiceTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(plan["stop_loss"])
         self.assertEqual(plan["entry_price"], fake_state.last_price)
 
-    async def test_scheduled_paper_limit_waits_without_expiring(self):
+    async def test_existing_scheduled_paper_limit_fills_immediately_at_current_price(self):
         from api.services import trading_control_service as svc
 
         pending = {
             "direction": "LONG",
-            "result": {"strategy_signal": "SCHEDULED_EVENING_LONG", "entry_price": 100},
+            "result": {
+                "direction": "LONG", "strategy_signal": "SCHEDULED_EVENING_LONG",
+                "entry_price": 100, "stop_loss": 90, "take_profit_1": 120,
+            },
             "created_at": 1,
             "expires_at": None,
             "price_triggered_only": True,
+            "scheduled_session_date": "2026-09-14",
+            "scheduled_session_key": "EVENING",
+            "scheduled_run_key": "2026-09-14:EVENING",
         }
-        fake_state = SimpleNamespace(pending_paper_order=pending, pending_live_order=None)
-        with patch.object(svc, "state", fake_state):
-            expired = await svc._expire_pending_order_if_needed(now=999999)
+        fake_state = SimpleNamespace(
+            pending_paper_order=pending, pending_live_order=None,
+            last_result={}, paper_account_start_trade_id=None,
+            add_log=lambda message: message,
+        )
+        trader = Mock(is_open=False)
+        trader.open_trade.return_value = 77
+        with patch.object(svc, "state", fake_state), patch.object(svc, "paper_trader", trader), \
+             patch.object(svc, "_paper_full_leverage_size", return_value=.02), \
+             patch.object(svc, "_scheduled_analysis_runs", {}), \
+             patch.object(svc, "record_scheduled_entry_session"), \
+             patch.object(svc, "_status_payload", return_value={}), \
+             patch.object(svc, "manager", SimpleNamespace(broadcast=AsyncMock())), \
+             patch.object(svc, "_send_filled_position_email", AsyncMock()):
+            await svc._check_pending_paper_entry(104)
 
-        self.assertFalse(expired)
-        self.assertIs(fake_state.pending_paper_order, pending)
+        trader.open_trade.assert_called_once()
+        _, plan = trader.open_trade.call_args.args
+        self.assertEqual(plan["entry_price"], 104)
+        self.assertIsNone(fake_state.pending_paper_order)
+
+    async def test_scheduled_paper_entry_skips_pending_state_and_fills_now(self):
+        from api.services import trading_control_service as svc
+
+        plan = {
+            "direction": "LONG", "entry_price": 100,
+            "stop_loss": 90, "take_profit_1": 120,
+        }
+        fake_state = SimpleNamespace(
+            last_price=104, last_result={}, pending_paper_order=None,
+            paper_account_start_trade_id=None, add_log=lambda message: message,
+        )
+        trader = Mock(is_open=False)
+
+        def open_now(*_args):
+            trader.is_open = True
+            return 77
+
+        trader.open_trade.side_effect = open_now
+        notifier = AsyncMock()
+        with patch.object(svc, "state", fake_state), patch.object(svc, "paper_trader", trader), \
+             patch.object(svc, "_scheduled_analysis_runs", {}), \
+             patch.object(svc, "_paper_full_leverage_size", return_value=.02), \
+             patch.object(svc, "record_scheduled_entry_session"), \
+             patch.object(svc, "risk_mgr", Mock()), \
+             patch.object(svc, "_status_payload", return_value={}), \
+             patch.object(svc, "manager", SimpleNamespace(broadcast=AsyncMock())), \
+             patch.object(svc, "_send_trade_event_notification", notifier):
+            entered = await svc._execute_scheduled_paper_entry(
+                "2026-09-14", "EVENING", "2026-09-14:EVENING", "LONG", plan,
+            )
+
+        self.assertTrue(entered)
+        trader.open_trade.assert_called_once()
+        direction, plan = trader.open_trade.call_args.args
+        self.assertEqual(direction, "LONG")
+        self.assertEqual(plan["entry_price"], 104)
+        self.assertIsNone(fake_state.pending_paper_order)
+        self.assertEqual(notifier.await_args.args[0], "ENTRY")
 
     async def test_live_deadline_uses_market_order_instead_of_waiting_for_limit(self):
         from api.services import trading_control_service as svc

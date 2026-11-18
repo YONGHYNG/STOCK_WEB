@@ -233,6 +233,35 @@ def _paper_three_stage_plan(result: dict) -> dict:
     return plan
 
 
+def _reprice_scheduled_paper_now(result: dict, current_price: float) -> dict:
+    """계획 종류와 무관하게 기존 보호 간격을 유지하며 PAPER 진입가를 현재가로 옮긴다."""
+    current = float(current_price or 0)
+    repriced = dict(result)
+    direction = str(repriced.get("direction") or "HOLD").upper()
+    if current <= 0 or direction not in ("LONG", "SHORT"):
+        return repriced
+
+    if float(repriced.get("scheduled_stop_gap") or 0) > 0:
+        return reprice_scheduled_result(repriced, current)
+
+    previous_entry = float(repriced.get("entry_price") or current)
+    stop = float(repriced.get("stop_loss") or 0)
+    tp1 = float(repriced.get("take_profit_1") or 0)
+    tp2 = float(repriced.get("take_profit_2") or 0)
+    stop_gap = abs(previous_entry - stop) if stop > 0 else 0.0
+    tp1_gap = abs(tp1 - previous_entry) if tp1 > 0 else 0.0
+    tp2_gap = abs(tp2 - previous_entry) if tp2 > 0 else 0.0
+    scale_direction = 1 if direction == "LONG" else -1
+    repriced["entry_price"] = current
+    if stop_gap > 0:
+        repriced["stop_loss"] = current - scale_direction * stop_gap
+    if tp1_gap > 0:
+        repriced["take_profit_1"] = current + scale_direction * tp1_gap
+    if tp2_gap > 0:
+        repriced["take_profit_2"] = current + scale_direction * tp2_gap
+    return repriced
+
+
 def _is_range_result(result: Optional[dict]) -> bool:
     result = result or {}
     return (
@@ -1028,41 +1057,37 @@ async def _auto_paper_trade(direction: str, r: dict):
     return True
 
 
-async def _queue_scheduled_paper_order(
+async def _execute_scheduled_paper_entry(
     session_date: str,
     session_key: str,
     run_key: str,
     direction: str,
     plan: dict,
 ) -> bool:
-    """고정 세션 PAPER 지정가를 실제 가격 도달 전까지 미체결로 유지한다."""
+    """고정 세션 PAPER 계획을 현재가로 재산정해 대기 없이 체결한다."""
     if paper_trader.is_open or state.pending_paper_order:
         return False
-    limit_price = float(plan.get("entry_price") or 0)
-    if limit_price <= 0:
+    current_price = float(state.last_price or 0)
+    if current_price <= 0:
         return False
+    immediate_plan = _paper_three_stage_plan(
+        _reprice_scheduled_paper_now(plan, current_price)
+    )
     state.pending_paper_order = {
         "direction": direction,
-        "result": plan,
+        "result": immediate_plan,
         "created_at": time.time(),
         "expires_at": None,
-        # 세션이 끝나거나 최신 신호가 달라져도 지정가에 실제로 닿기 전에는
-        # 체결하지 않고, 시간 만료로 시장가처럼 처리하지도 않는다.
-        "price_triggered_only": True,
+        # 공통 PAPER 체결·분할계획 초기화 경로를 재사용하되 사용자에게
+        # 체결 대기 상태를 노출하지 않고 같은 호출 안에서 끝낸다.
+        "scheduled_immediate": True,
         "scheduled_session_date": session_date,
         "scheduled_session_key": session_key,
         "scheduled_run_key": run_key,
     }
     risk_mgr.record_order_placed()
-    detail = f"PAPER {direction} 1차 50% 지정가 ${limit_price:,.2f} 체결 대기"
-    record_scheduled_entry_session(
-        session_date, session_key, "PENDING", "PAPER_TRADING", direction, detail,
-    )
-    msg = state.add_log(f"[고정 세션 {session_key}] {detail}")
-    await manager.broadcast({"type": "log", "data": {"message": msg}})
-    await _send_trade_event_notification("PENDING", plan, "PAPER")
-    await manager.broadcast({"type": "status", "data": _status_payload()})
-    return True
+    await _check_pending_paper_entry(current_price)
+    return bool(paper_trader.is_open and not state.pending_paper_order)
 
 
 async def _send_trade_event_notification(event: str, result: dict, mode: Optional[str] = None):
@@ -1111,7 +1136,16 @@ async def _check_pending_paper_entry(price: float):
     opposite = "SHORT" if direction == "LONG" else "LONG"
     manual_limit = str(result.get("strategy_signal") or "").startswith("MANUAL_")
     price_triggered_only = bool(pending.get("price_triggered_only"))
-    still_valid = manual_limit or price_triggered_only or (
+    scheduled_immediate = bool(
+        pending.get("scheduled_immediate")
+        or (price_triggered_only and pending.get("scheduled_run_key"))
+    )
+    if scheduled_immediate:
+        # 이전 버전에서 남은 고정 세션 대기 주문도 다음 가격 틱에 현재가로
+        # 진입가·보호가·수량을 다시 계산해 즉시 체결한다.
+        result = _paper_three_stage_plan(_reprice_scheduled_paper_now(result, float(price)))
+        pending["result"] = result
+    still_valid = manual_limit or price_triggered_only or scheduled_immediate or (
         latest.get("direction") == direction
         and _is_order_eligible(latest)
         and _entry_timing_check(latest, direction, price)[0]
@@ -1124,7 +1158,10 @@ async def _check_pending_paper_entry(price: float):
         await manager.broadcast({"type": "status", "data": _status_payload()})
         return
     limit_price = float(result.get("entry_price") or 0)
-    filled = (direction == "LONG" and price <= limit_price) or (direction == "SHORT" and price >= limit_price)
+    filled = scheduled_immediate or (
+        (direction == "LONG" and price <= limit_price)
+        or (direction == "SHORT" and price >= limit_price)
+    )
     if not filled:
         return
     trade_id = paper_trader.open_trade(direction, result)
@@ -1170,8 +1207,9 @@ async def _check_pending_paper_entry(price: float):
             str(scheduled_date), str(scheduled_key), "ENTERED",
             "PAPER_TRADING", direction, detail,
         )
+        execution_label = "즉시 체결" if scheduled_immediate else "지정가 체결"
         msg = state.add_log(
-            f"[고정 세션 {scheduled_key} 지정가 체결] {direction} #{trade_id}  "
+            f"[고정 세션 {scheduled_key} {execution_label}] {direction} #{trade_id}  "
             f"${limit_price:,.2f}"
         )
     else:
@@ -2095,7 +2133,7 @@ async def _execute_legacy_scheduled_entry(session_date: str, session_key: str) -
     forced = apply_scheduled_entry_offset(forced, risk_cfg)
     if mode == "PAPER_TRADING":
         plan = _paper_three_stage_plan(forced)
-        return await _queue_scheduled_paper_order(
+        return await _execute_scheduled_paper_entry(
             session_date, session_key, run_key, direction, plan,
         )
     elif mode == "LIVE_TRADING":
@@ -2231,7 +2269,7 @@ async def _execute_scheduled_entry(session_date: str, session_key: str) -> bool:
         result = build_forced_entry_result(
             latest, float(state.last_price), direction, session_key, risk_cfg,
         )
-        result = reprice_scheduled_result(result, float(state.last_price))
+        result = _reprice_scheduled_paper_now(result, float(state.last_price))
         result.update({
             "direction": direction,
             "planned_direction": direction,
@@ -2323,9 +2361,11 @@ async def _execute_scheduled_entry(session_date: str, session_key: str) -> bool:
                 await manager.broadcast({"type": "log", "data": {"message": msg}})
             return False
 
-    # 정상 Volume Event는 유리한 지정가를 사용할 수 있지만, 마감 의무 진입은
-    # 지정가 대기로 08:35/23:25를 넘기지 않도록 현재가 계획을 그대로 사용한다.
-    if not mandatory_fallback:
+    # PAPER 고정 세션은 체결 대기 없이 현재가로 진입하고, LIVE 정상
+    # Volume Event만 유리한 지정가 오프셋을 유지한다.
+    if mode == "PAPER_TRADING":
+        result = _reprice_scheduled_paper_now(result, float(state.last_price))
+    elif not mandatory_fallback:
         result = apply_scheduled_entry_offset(result, risk_cfg)
     state.last_result = result
     await manager.broadcast({"type": "signal", "data": result})
@@ -2384,14 +2424,10 @@ async def _execute_scheduled_entry(session_date: str, session_key: str) -> bool:
             "1차 50% 진입 · 롱은 현재 평단 미만, 숏은 현재 평단 초과에서만 추가",
             "추세·거래량 조건 유지 시 더 좋은 가격에서 25%씩 최대 두 번 추가",
         ]
-        queued = await _queue_scheduled_paper_order(
+        entered = await _execute_scheduled_paper_entry(
             session_date, session_key, run_key, direction, plan,
         )
-        if queued and mandatory_fallback:
-            # 의무 진입 계획은 현재가로 만들었으므로 PAPER에서도 같은 호출 안에
-            # 체결해 '방향 확정'이 아니라 실제 포지션 보유 상태를 보장한다.
-            await _check_pending_paper_entry(float(state.last_price))
-        return queued
+        return entered
 
     # LIVE는 실거래 허용이 명시적으로 켜진 경우에도 위험기반 전체 수량의 50%만 첫 주문한다.
     full_size = max(0.0, float(result.get("position_size_btc") or risk_cfg.order_size_btc))

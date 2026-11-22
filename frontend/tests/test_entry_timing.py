@@ -413,6 +413,11 @@ class ServiceTimingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(response["ok"])
             plan = fake_state.pending_paper_order["result"]
             self.assertEqual(
+                fake_state.pending_paper_order["expires_at"]
+                - fake_state.pending_paper_order["created_at"],
+                svc.MANUAL_PENDING_ORDER_TTL_SECONDS,
+            )
+            self.assertEqual(
                 (plan["second_entry_price"], plan["third_entry_price"]), expected,
             )
 
@@ -999,20 +1004,62 @@ class ServiceTimingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(state.pending_paper_order)
             trader.open_trade.assert_not_called()
 
-    async def test_manual_paper_limit_order_does_not_expire(self):
+    async def test_manual_paper_limit_order_expires_after_seven_hours(self):
         from api.services import trading_control_service as svc
         pending = {
             "direction": "SHORT",
             "result": {"strategy_signal": "MANUAL_SHORT_LIMIT", "entry_price": 100},
             "created_at": 1,
-            "expires_at": 2,
+            "expires_at": 1 + svc.MANUAL_PENDING_ORDER_TTL_SECONDS,
         }
-        state = SimpleNamespace(pending_paper_order=pending, pending_live_order=None)
-        with patch.object(svc, "state", state):
-            expired = await svc._expire_pending_order_if_needed(now=999)
+        state = SimpleNamespace(
+            pending_paper_order=pending, pending_live_order=None,
+            last_result={"direction": "SHORT"}, auto_trade_enabled=True,
+            emergency_stopped=False, add_log=lambda message: message,
+        )
+        manager = SimpleNamespace(broadcast=AsyncMock())
+        with patch.object(svc, "state", state), \
+             patch.object(svc, "manager", manager), \
+             patch.object(svc, "_status_payload", return_value={}), \
+             patch.object(svc, "_check_auto_trade", AsyncMock()) as auto_trade:
+            before_expiry = await svc._expire_pending_order_if_needed(
+                now=pending["expires_at"] - 1,
+            )
+            expired = await svc._expire_pending_order_if_needed(
+                now=pending["expires_at"],
+            )
 
-        self.assertFalse(expired)
-        self.assertIs(state.pending_paper_order, pending)
+        self.assertFalse(before_expiry)
+        self.assertTrue(expired)
+        self.assertIsNone(state.pending_paper_order)
+        auto_trade.assert_not_awaited()
+
+    async def test_manual_live_limit_order_is_cancelled_after_seven_hours(self):
+        from api.services import trading_control_service as svc
+        expires_at = 100 + svc.MANUAL_PENDING_ORDER_TTL_SECONDS
+        pending = {
+            "direction": "LONG", "entry_price": 100.0, "order_id": "manual-1",
+            "manual_order": True, "created_at": 100, "expires_at": expires_at,
+        }
+        state = SimpleNamespace(
+            pending_paper_order=None, pending_live_order=pending,
+            pending_live_order_id="manual-1", last_result={"direction": "LONG"},
+            auto_trade_enabled=True, emergency_stopped=False,
+            add_log=lambda message: message,
+        )
+        private = Mock()
+        with patch.object(svc, "state", state), \
+             patch.object(svc, "private_client", private), \
+             patch.object(svc, "manager", SimpleNamespace(broadcast=AsyncMock())), \
+             patch.object(svc, "_status_payload", return_value={}), \
+             patch.object(svc, "_check_auto_trade", AsyncMock()) as auto_trade:
+            expired = await svc._expire_pending_order_if_needed(now=expires_at)
+
+        self.assertTrue(expired)
+        private.cancel_order.assert_called_once_with("manual-1")
+        self.assertIsNone(state.pending_live_order)
+        self.assertIsNone(state.pending_live_order_id)
+        auto_trade.assert_not_awaited()
 
 
 if __name__ == "__main__":

@@ -93,6 +93,7 @@ PAPER_SCALE_IN_MIN_STOP_GAP_USDT = (
 )
 PENDING_ORDER_TTL_SECONDS = 10 * 60
 RANGE_PENDING_ORDER_TTL_SECONDS = 10 * 60
+MANUAL_PENDING_ORDER_TTL_SECONDS = 7 * 60 * 60
 PENDING_CANCEL_RETRY_SECONDS = 60
 SCHEDULED_ANALYSIS_INTERVAL_SECONDS = 20
 SCHEDULED_STABLE_SIGNAL_SAMPLES = 3
@@ -277,13 +278,18 @@ def _pending_result(pending: Optional[dict]) -> dict:
 def _pending_order_timestamps(
     now: Optional[float] = None,
     result: Optional[dict] = None,
+    manual_order: bool = False,
 ) -> dict:
     created_at = float(now if now is not None else time.time())
-    ttl = (
-        RANGE_PENDING_ORDER_TTL_SECONDS
-        if _is_range_result(result)
-        else PENDING_ORDER_TTL_SECONDS
-    )
+    is_manual = manual_order or str(
+        (result or {}).get("strategy_signal") or ""
+    ).startswith("MANUAL_")
+    if is_manual:
+        ttl = MANUAL_PENDING_ORDER_TTL_SECONDS
+    elif _is_range_result(result):
+        ttl = RANGE_PENDING_ORDER_TTL_SECONDS
+    else:
+        ttl = PENDING_ORDER_TTL_SECONDS
     return {
         "created_at": created_at,
         "expires_at": created_at + ttl,
@@ -1228,10 +1234,10 @@ async def _expire_pending_order_if_needed(now: Optional[float] = None) -> bool:
         return False
 
     pending_result = _pending_result(pending)
-    if (
-        str(pending_result.get("strategy_signal") or "").startswith("MANUAL_")
-        or pending.get("price_triggered_only")
-    ):
+    is_manual = bool(pending.get("manual_order")) or str(
+        pending_result.get("strategy_signal") or ""
+    ).startswith("MANUAL_")
+    if pending.get("price_triggered_only"):
         return False
 
     if pending_result.get("entry_timing") and not str(pending_result.get("strategy_signal", "")).startswith("SCHEDULED_"):
@@ -1241,9 +1247,11 @@ async def _expire_pending_order_if_needed(now: Optional[float] = None) -> bool:
 
     expires_at = float(pending.get("expires_at") or 0)
     if expires_at <= 0:
+        created_at = float(pending.get("created_at") or checked_at)
         timestamps = _pending_order_timestamps(
-            checked_at,
-            _pending_result(pending),
+            created_at,
+            pending_result,
+            manual_order=is_manual,
         )
         pending.update(timestamps)
         await manager.broadcast({"type": "status", "data": _status_payload()})
@@ -1289,15 +1297,16 @@ async def _expire_pending_order_if_needed(now: Optional[float] = None) -> bool:
     else:
         state.pending_paper_order = None
 
+    expiry_action = "수동 주문 종료" if is_manual else "최신 확정 신호로 재계산"
     msg = state.add_log(
         f"[{mode} 대기 주문 {ttl_minutes}분 만료] {direction} ${old_entry:,.2f} 취소 · "
-        "최신 확정 신호로 재계산"
+        f"{expiry_action}"
     )
     await manager.broadcast({"type": "log", "data": {"message": msg}})
     await manager.broadcast({"type": "status", "data": _status_payload()})
 
     latest = state.last_result
-    if latest and state.auto_trade_enabled and not state.emergency_stopped:
+    if not is_manual and latest and state.auto_trade_enabled and not state.emergency_stopped:
         await _check_auto_trade(latest)
     return True
 
@@ -3031,7 +3040,8 @@ async def place_order(payload: OrderPayload):
             "direction": payload.side,
             "entry_price": limit_price,
             "order_id": state.pending_live_order_id,
-            **_pending_order_timestamps(),
+            "manual_order": True,
+            **_pending_order_timestamps(manual_order=True),
         }
         msg = state.add_log(
             f"[수동 지정가 주문] {payload.side} {payload.size} BTC @ ${limit_price:,.1f}  "
@@ -3066,8 +3076,7 @@ async def place_paper_pending_order(payload: PaperPendingOrderPayload):
     state.pending_paper_order = {
         "direction": direction,
         "result": result,
-        "created_at": time.time(),
-        "expires_at": None,
+        **_pending_order_timestamps(result=result),
     }
     risk_mgr.record_order_placed()
     msg = state.add_log(

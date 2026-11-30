@@ -6,8 +6,9 @@ from typing import Optional
 from backend.config import SYMBOL, TAKER_FEE_RATE, TIMEFRAMES
 from backend.risk.settings import load as load_risk_settings
 from backend.strategy.indicator import add_indicators
-from backend.strategy.strategy import VolumeTrendRsiStrategy
+from backend.strategy.strategy import StrategyDecision, VolumeTrendRsiStrategy
 from backend.strategy.entry_timing import assess_entry_timing, timing_entry_check
+from backend.strategy.vwap_momentum import SIGNAL_SUFFIX, forecast_log_return
 
 
 @dataclass
@@ -91,6 +92,7 @@ class TradingAIEngine:
         all_time_low: Optional[float] = None,
         market: Optional[dict] = None,
         account_equity: Optional[float] = None,
+        use_vwap_momentum: bool = False,
     ) -> TradingResult:
         market = market or {}
         frame_info = self._analyze_frames(candles_by_timeframe)
@@ -101,10 +103,30 @@ class TradingAIEngine:
             price = float(entry_frame.iloc[-1]["close"]) if len(entry_frame) else 0.0
             return self._empty(price, "5분봉 MA200 계산을 위한 확정 캔들이 부족합니다.", frame_info)
 
-        decision = self.strategy.evaluate(entry_frame)
         last = entry_frame.iloc[-1]
         analysis_price = float(market.get("last_price") or last["close"])
         pricing = self._pricing(analysis_price, market)
+        if use_vwap_momentum:
+            forecast = forecast_log_return(entry_frame)
+            if forecast is None:
+                return self._empty(analysis_price, "VWAP 모멘텀 계산용 확정봉 부족", frame_info)
+            expected_return = math.expm1(forecast)
+            reason = f"VWAP 모멘텀 30분 예상 수익률 {expected_return:+.3%}"
+            side = "HOLD"
+            if abs(expected_return) > 2 * TAKER_FEE_RATE:
+                side = "LONG" if forecast > 0 else "SHORT"
+            decision = StrategyDecision(
+                signal=side + SIGNAL_SUFFIX if side != "HOLD" else "HOLD",
+                direction=side,
+                state="VWAP_MOMENTUM",
+                entry_price=analysis_price,
+                support_level=None,
+                breakout_level=None,
+                reasons=[reason],
+                warnings=[] if side != "HOLD" else ["예상 변동 폭이 왕복 테이커 수수료 이하"],
+            )
+        else:
+            decision = self.strategy.evaluate(entry_frame)
         direction = decision.direction
         candidate_direction = decision.direction
         warnings = list(decision.warnings)

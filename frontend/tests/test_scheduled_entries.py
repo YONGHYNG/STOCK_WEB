@@ -1,6 +1,9 @@
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from backend.scheduled_entries import (
     KST,
@@ -14,6 +17,57 @@ from backend.scheduled_entries import (
     scheduled_session_bounds,
     seconds_until_session_end,
 )
+
+
+class IndependentVwapSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_vwap_enters_each_session_without_replacing_existing_trade(self):
+        from api.services import trading_control_service as service
+        from backend import database
+        from backend.config import SYMBOL
+        from backend.order.paper_trader import PaperTrader
+
+        with closing(sqlite3.connect(":memory:")) as connection, patch.object(
+            database, "get_connection", return_value=connection
+        ):
+            connection.row_factory = sqlite3.Row
+            database.init_db()
+            legacy = PaperTrader()
+            vwap = PaperTrader(vwap=True)
+            legacy_id = legacy.open_trade("LONG", {"entry_price": 64000, "position_size_btc": 0.01})
+            state = SimpleNamespace(
+                last_price=64000, last_result=None, trading_mode="PAPER_TRADING",
+                auto_trade_enabled=True, emergency_stopped=False, add_log=lambda msg: msg,
+            )
+            result = {
+                "direction": "SHORT", "entry_price": 64000, "stop_loss": 64400,
+                "take_profit_1": 63600, "take_profit_2": 63400, "risk_reward_ratio": 1.5,
+                "position_size_btc": 0.001, "confidence": 80, "entry_grade": "A",
+                "strategy_signal": "SHORT_VWAP_MOMENTUM", "timeframe_directions": {},
+            }
+            with patch.multiple(
+                service, paper_trader=legacy, vwap_paper_trader=vwap, state=state,
+                _vwap_session_signal={}, _analysis_account_equity=Mock(return_value=100),
+                _status_payload=Mock(return_value={}), _is_order_eligible=Mock(return_value=True),
+                _send_trade_event_notification=AsyncMock(), get_recent_candles=Mock(return_value=[]),
+                get_paper_account=Mock(return_value={"balance": 100}),
+                risk_mgr=Mock(check_entry=Mock(return_value=(True, ""))),
+            ), patch.object(service.manager, "broadcast", new_callable=AsyncMock), patch.object(
+                service.engine, "analyze_multi_timeframe",
+                return_value=SimpleNamespace(to_dict=lambda: dict(result)),
+            ), patch.object(service.time, "time") as clock:
+                for session, hour in (("MORNING", 6), ("EVENING", 17)):
+                    clock.return_value = datetime(2026, 8, 19, hour, 10, tzinfo=KST).timestamp()
+                    result["timestamp"] = int(clock.return_value * 1000) - 300_000
+                    await service._execute_vwap_session("2026-08-19", session)
+                    row = database.get_vwap_session_trade(SYMBOL, f"2026-08-19:{session}")
+                    self.assertEqual(row["id"], vwap.open_id)
+                    self.assertEqual(database.get_open_trade(SYMBOL, "PAPER")["id"], legacy_id)
+                    restored = PaperTrader(vwap=True)
+                    restored.restore_from_db()
+                    self.assertEqual(restored.open_id, vwap.open_id)
+                    vwap.force_close(63800)
+                    await service._execute_vwap_session("2026-08-19", session)
+                    self.assertFalse(vwap.is_open)
 
 
 class ScheduledEntryTests(unittest.TestCase):

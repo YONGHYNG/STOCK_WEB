@@ -42,7 +42,8 @@ class PaperTrader:
     실제 주문은 전혀 보내지 않습니다.
     """
 
-    def __init__(self):
+    def __init__(self, *, vwap: bool = False):
+        self.vwap = vwap
         self._open_id:   int | None  = None
         self._open_data: dict | None = None   # {direction, entry, sl, tp1, tp2}
 
@@ -62,7 +63,7 @@ class PaperTrader:
 
     # ── Trade lifecycle ─────────────────────────────────────────────────────────
 
-    def open_trade(self, direction: str, r: dict) -> int:
+    def open_trade(self, direction: str, r: dict, *, vwap_session: str | None = None) -> int:
         """
         모의 포지션을 DB에 기록합니다.
         Returns: trade_id
@@ -86,6 +87,7 @@ class PaperTrader:
             size_btc      = r.get("position_size_btc"),
             position_size_percent = float(r.get("position_size_percent") or 100),
             entry_stage   = int(r.get("entry_stage") or 2),
+            vwap_session  = vwap_session,
         )
         self._open_id   = trade_id
         self._open_data = {
@@ -260,7 +262,7 @@ class PaperTrader:
 
     def restore_from_db(self):
         """프로그램 재시작 시 PAPER_OPEN 상태의 거래를 복구합니다."""
-        row = db.get_open_trade(SYMBOL, trade_type="PAPER")
+        row = db.get_open_trade(SYMBOL, trade_type="PAPER", vwap=self.vwap)
         if row:
             self._open_id   = row["id"]
             self._open_data = {

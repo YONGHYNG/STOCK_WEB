@@ -162,11 +162,20 @@ def init_db() -> None:
             "ALTER TABLE trades ADD COLUMN partial_realized_pnl_amount REAL NOT NULL DEFAULT 0",
             "ALTER TABLE trades ADD COLUMN tp1_taken INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE trades ADD COLUMN tp2_taken INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE trades ADD COLUMN vwap_session TEXT",
         ):
             try:
                 conn.execute(migration)
             except sqlite3.OperationalError:
                 pass
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS trades_vwap_session_unique "
+            "ON trades(symbol, vwap_session) WHERE trade_type='PAPER' AND vwap_session IS NOT NULL"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS trades_vwap_open_unique "
+            "ON trades(symbol) WHERE trade_type='PAPER' AND vwap_session IS NOT NULL AND result='OPEN'"
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS live_execution_state (
@@ -413,6 +422,7 @@ def open_trade(
     size_btc: Optional[float] = None,
     position_size_percent: float = 100.0,
     entry_stage: int = 2,
+    vwap_session: Optional[str] = None,
 ) -> int:
     """새 거래를 열고 trade ID를 반환합니다. trade_type: 'LIVE' | 'PAPER' | 'PLAN'"""
     with get_connection() as conn:
@@ -421,8 +431,8 @@ def open_trade(
             INSERT INTO trades
             (symbol, trade_type, direction, entry_price, stop_loss, take_profit_1, take_profit_2,
              risk_reward, confidence, long_prob, short_prob, tf_directions, entry_reason, size_btc,
-             initial_size_btc, remaining_size_btc, position_size_percent, entry_stage, result)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+             initial_size_btc, remaining_size_btc, position_size_percent, entry_stage, vwap_session, result)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
             """,
             (
                 symbol, trade_type, direction, entry_price, stop_loss, take_profit_1, take_profit_2,
@@ -434,6 +444,7 @@ def open_trade(
                 size_btc,
                 float(position_size_percent),
                 int(entry_stage),
+                vwap_session,
             ),
         )
         conn.commit()
@@ -603,12 +614,22 @@ def record_paper_partial_exit(
         conn.commit()
 
 
-def get_open_trade(symbol: str, trade_type: str = "LIVE") -> Optional[dict]:
+def get_open_trade(symbol: str, trade_type: str = "LIVE", *, vwap: bool = False) -> Optional[dict]:
     """현재 오픈 중인 거래를 반환합니다. trade_type: 'LIVE' | 'PAPER' | 'PLAN'"""
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT * FROM trades WHERE symbol=? AND trade_type=? AND result='OPEN' ORDER BY id DESC LIMIT 1",
-            (symbol, trade_type),
+            """SELECT * FROM trades WHERE symbol=? AND trade_type=? AND result='OPEN'
+               AND (vwap_session IS NOT NULL)=? ORDER BY id DESC LIMIT 1""",
+            (symbol, trade_type, vwap),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_vwap_session_trade(symbol: str, session: str) -> Optional[dict]:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM trades WHERE symbol=? AND trade_type='PAPER' AND vwap_session=?",
+            (symbol, session),
         ).fetchone()
     return dict(row) if row else None
 

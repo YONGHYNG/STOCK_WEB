@@ -40,6 +40,7 @@ from backend.database import (
     get_all_time_high,
     get_all_time_low,
     get_open_trade,
+    get_vwap_session_trade,
     get_first_trade_trigger_candle,
     get_trade,
     get_paper_account,
@@ -82,6 +83,9 @@ engine = TradingAIEngine()
 volume_event_engine = VolumeEventStrategy()
 executor = ThreadPoolExecutor(max_workers=8)
 paper_trader = PaperTrader()
+vwap_paper_trader = PaperTrader(vwap=True)
+_vwap_session_signal: dict = {}
+_volume_session_signal: dict = {}
 risk_cfg = risk_settings_store.load()
 risk_mgr = RiskManager(risk_cfg)
 PAPER_ACCOUNT_INITIAL_BALANCE = 100.0
@@ -196,12 +200,12 @@ def _elapsed_since_entry(row: dict, timestamp_ms: Optional[int] = None) -> int:
 
 
 def _paper_full_leverage_size(entry_price: float) -> float:
-    """현재 모의 잔액 전부를 고정 20배 명목금액으로 환산한 BTC 수량."""
+    """VWAP 포지션에 사용 중인 명목금액을 제외하고 BTC 수량을 계산한다."""
     entry = float(entry_price or 0)
     if entry <= 0:
         return 0.0
     account = get_paper_account(PAPER_ACCOUNT_INITIAL_BALANCE, PAPER_ACCOUNT_LEVERAGE)
-    notional = max(0.0, float(account["balance"])) * PAPER_ACCOUNT_LEVERAGE
+    notional = max(0.0, float(account["balance"]) * PAPER_ACCOUNT_LEVERAGE - _paper_open_notional(vwap_paper_trader))
     return round(notional / entry, 8)
 
 
@@ -456,13 +460,14 @@ def _analysis_account_equity() -> Optional[float]:
     return _account_equity_from_cache()
 
 
-def _paper_position_payload() -> Optional[dict]:
-    if not paper_trader.is_open or not paper_trader.open_data:
-        paper_trader.restore_from_db()
-    if not paper_trader.is_open or not paper_trader.open_data:
+def _paper_position_payload(trader: Optional[PaperTrader] = None) -> Optional[dict]:
+    trader = paper_trader if trader is None else trader
+    if not trader.is_open or not trader.open_data:
+        trader.restore_from_db()
+    if not trader.is_open or not trader.open_data:
         return None
-    data = paper_trader.open_data
-    row = get_open_trade(SYMBOL, trade_type="PAPER")
+    data = trader.open_data
+    row = get_trade(trader.open_id)
     entry = float(data.get("entry") or 0)
     current = float(state.last_price or entry or 0)
     direction = data.get("direction")
@@ -476,7 +481,7 @@ def _paper_position_payload() -> Optional[dict]:
     fee_pct = float(MAKER_FEE_RATE) * 2 * 100
     net_pnl_pct = gross_pnl_pct - fee_pct
     return {
-        "id": paper_trader.open_id,
+        "id": trader.open_id,
         "symbol": SYMBOL,
         "trade_type": "PAPER",
         "direction": direction,
@@ -536,15 +541,12 @@ def _paper_account_payload() -> dict:
     balance = float(account["balance"])
     leverage = float(account["leverage"])
     realized_pnl = balance - initial_balance
-    paper_position = _paper_position_payload()
     unrealized_pnl = 0.0
-    if paper_position:
-        position_notional = (
-            float(paper_position.get("size_btc") or 0)
-            * float(paper_position.get("entry_price") or 0)
-        )
-        unrealized_pnl = position_notional * (float(paper_position.get("pnl_pct") or 0) / 100)
-        unrealized_pnl = max(unrealized_pnl, -balance)
+    for trader in (paper_trader, vwap_paper_trader):
+        position = _paper_position_payload(trader)
+        if position:
+            unrealized_pnl += _paper_open_notional(trader) * float(position["pnl_pct"]) / 100
+    unrealized_pnl = max(unrealized_pnl, -balance)
     equity = balance + unrealized_pnl
     return {
         "initial_balance": initial_balance,
@@ -749,9 +751,10 @@ async def _check_tp_sl(price: float):
     )
 
 
-async def _check_paper_tp_sl(price: float):
-    result_code = paper_trader.check_tp_sl(price)
-    t = paper_trader.open_data
+async def _check_paper_tp_sl(price: float, trader: Optional[PaperTrader] = None):
+    trader = paper_trader if trader is None else trader
+    result_code = trader.check_tp_sl(price)
+    t = trader.open_data
     if not result_code:
         return
     entry, direction = t["entry"], t["direction"]
@@ -764,9 +767,9 @@ async def _check_paper_tp_sl(price: float):
     profit_reason = f"[모의 지정가] TP1 전량 청산: ${entry:,.2f} → ${limit_exit_price:,.2f}  ({sign}{pnl_pct:.2f}%)" if result_code == "TP1" else ""
     loss_reason = f"[모의 지정가] 손절 체결: ${entry:,.2f} → ${limit_exit_price:,.2f}  ({sign}{pnl_pct:.2f}%)" if result_code == "SL" else ""
     if result_code == "SL":
-        row = get_trade(paper_trader.open_id) or {}
-        loss_reason = _append_loss_analysis(loss_reason, paper_trader.open_id, _elapsed_since_entry(row) if row else None)
-    tid, pnl = paper_trader.close_trade(exit_price=limit_exit_price, result=result_code,
+        row = get_trade(trader.open_id) or {}
+        loss_reason = _append_loss_analysis(loss_reason, trader.open_id, _elapsed_since_entry(row) if row else None)
+    tid, pnl = trader.close_trade(exit_price=limit_exit_price, result=result_code,
                                         profit_reason=profit_reason, loss_reason=loss_reason)
     await _cancel_scheduled_scale_in_after_exit(tid, result_code)
     risk_mgr.record_trade_result(pnl, result_code)
@@ -1168,7 +1171,7 @@ async def _check_pending_paper_entry(price: float):
         (direction == "LONG" and price <= limit_price)
         or (direction == "SHORT" and price >= limit_price)
     )
-    if not filled:
+    if not filled or not _paper_can_add_notional(float(result.get("position_size_btc") or 0) * limit_price):
         return
     trade_id = paper_trader.open_trade(direction, result)
     state.pending_paper_order = None
@@ -1408,6 +1411,8 @@ async def price_loop():
                     await _check_paper_tp_sl(price)
                     if paper_trader.is_open:
                         await manager.broadcast({"type": "status", "data": _status_payload()})
+                if vwap_paper_trader.is_open:
+                    await _check_paper_tp_sl(price, vwap_paper_trader)
         except Exception:
             pass
         await asyncio.sleep(2)
@@ -1615,6 +1620,8 @@ async def _complete_scheduled_paper_scale_in(
     if not is_better_scale_in_price(direction, fill_price, current_average):
         return False
     added_size = float(split.get("second_size_btc") or 0)
+    if not _paper_can_add_notional(added_size * fill_price):
+        return False
     current_size = float(current.get("size") or 0)
     total_size = current_size + added_size
     average = (
@@ -1735,6 +1742,8 @@ async def _complete_scheduled_profit_add(
         )
     if added_size <= 0:
         analysis_run.pop("pyramid", None)
+        return False
+    if not _paper_can_add_notional(added_size * price):
         return False
     current_size = float(current.get("size") or 0)
     new_total = current_size + added_size
@@ -2256,6 +2265,8 @@ async def _execute_scheduled_entry(session_date: str, session_key: str) -> bool:
     mandatory_fallback = False
     if direction not in ("LONG", "SHORT"):
         if not force_entry_due:
+            _volume_session_signal.clear()
+            _volume_session_signal.update(result, session=run_key)
             state.last_result = result
             await manager.broadcast({"type": "signal", "data": result})
             msg = state.add_log(
@@ -2296,6 +2307,8 @@ async def _execute_scheduled_entry(session_date: str, session_key: str) -> bool:
         mandatory_fallback = True
         event_id = 0
 
+    _volume_session_signal.clear()
+    _volume_session_signal.update(result, session=run_key)
     if mode == "PAPER_TRADING" and paper_trader.is_open:
         previous = dict(paper_trader.open_data or {})
         previous_direction = str(previous.get("direction") or "HOLD").upper()
@@ -2484,12 +2497,94 @@ async def _execute_scheduled_entry(session_date: str, session_key: str) -> bool:
     return True
 
 
+def _paper_open_notional(trader: PaperTrader) -> float:
+    position = trader.open_data or {}
+    return float(position.get("size") or 0) * float(position.get("entry") or 0)
+
+
+def _paper_can_add_notional(additional: float) -> bool:
+    if not vwap_paper_trader.is_open:
+        return True
+    account = get_paper_account(PAPER_ACCOUNT_INITIAL_BALANCE, PAPER_ACCOUNT_LEVERAGE)
+    cap = float(account["balance"]) * PAPER_ACCOUNT_LEVERAGE
+    used = _paper_open_notional(paper_trader) + _paper_open_notional(vwap_paper_trader)
+    return used + additional <= cap
+
+
+async def _execute_vwap_session(session_date: str, session_key: str) -> None:
+    session = f"{session_date}:{session_key}"
+    if not state.last_price:
+        return
+    open_candle = int(time.time() * 1000) // 300_000 * 300_000
+    timestamp = open_candle - 300_000
+    session_start, _ = scheduled_session_bounds(session_date, session_key)
+    if timestamp < int(session_start.timestamp() * 1000):
+        return
+    if _vwap_session_signal.get("session") != session or _vwap_session_signal.get("timestamp") != timestamp:
+        frames = {
+            tf: get_recent_candles(SYMBOL, tf, 260) for tf in ("5m", "15m", "30m", "1H")
+        }
+        result = engine.analyze_multi_timeframe(
+            frames,
+            market={**(state.last_result or {}), "last_price": state.last_price},
+            account_equity=_analysis_account_equity(),
+            use_vwap_momentum=True,
+        ).to_dict()
+        if result["timestamp"] != timestamp:
+            return
+        _vwap_session_signal.clear()
+        _vwap_session_signal.update(result, session=session)
+        await manager.broadcast({"type": "status", "data": _status_payload()})
+    result = _vwap_session_signal
+    if (
+        state.trading_mode != "PAPER_TRADING"
+        or not state.auto_trade_enabled
+        or state.emergency_stopped
+        or vwap_paper_trader.is_open
+        or get_vwap_session_trade(SYMBOL, session)
+        or not _is_order_eligible(result)
+        or float(result.get("risk_reward_ratio") or 0) < 1.5
+    ):
+        return
+    direction = result["direction"]
+    plan = _reprice_scheduled_paper_now(result, float(state.last_price))
+    allowed, _ = risk_mgr.check_entry(
+        direction=direction,
+        confidence=plan["confidence"],
+        mode=TradingMode.PAPER_TRADING,
+        cached_positions=[],
+        private_client=None,
+        entry_price=plan["entry_price"],
+        stop_loss=plan["stop_loss"],
+        entry_grade=plan["entry_grade"],
+        risk_warnings=plan.get("risk_warnings"),
+        strategy_signal=plan["strategy_signal"],
+        timeframe_directions=plan["timeframe_directions"],
+    )
+    account = get_paper_account(PAPER_ACCOUNT_INITIAL_BALANCE, PAPER_ACCOUNT_LEVERAGE)
+    available_notional = float(account["balance"]) * PAPER_ACCOUNT_LEVERAGE - _paper_open_notional(paper_trader)
+    size = float(plan.get("position_size_btc") or 0)
+    if not allowed or size <= 0 or size * plan["entry_price"] > available_notional:
+        return
+    plan.update(position_size_percent=100, entry_stage=2)
+    trade_id = vwap_paper_trader.open_trade(direction, plan, vwap_session=session)
+    risk_mgr.record_order_placed()
+    msg = state.add_log(f"[{session_key} VWAP 모멘텀 모의 진입] #{trade_id} {direction}")
+    await manager.broadcast({"type": "log", "data": {"message": msg}})
+    await manager.broadcast({"type": "trade_update"})
+    await manager.broadcast({"type": "status", "data": _status_payload()})
+    await _send_trade_event_notification("ENTRY", plan, "PAPER")
+
+
 async def scheduled_entry_loop():
     while True:
         try:
             active = active_scheduled_session()
             if active:
-                await _execute_scheduled_entry(*active)
+                try:
+                    await _execute_scheduled_entry(*active)
+                finally:
+                    await _execute_vwap_session(*active)
             else:
                 # 종료 직전 틱을 놓쳤더라도 NO_TRADE로 끝내지 않고 마지막
                 # 분석값으로 의무 진입을 한 번 더 시도한다.
@@ -2572,45 +2667,46 @@ async def _reconcile_missed_exits() -> None:
     """서버 중단 중 저장된 1분봉이 TP/SL을 통과했으면 열린 기록을 자동 마감합니다."""
     if not risk_cfg.auto_stop_loss_analysis:
         return
-    paper_row = get_open_trade(SYMBOL, trade_type="PAPER")
-    if paper_row and paper_trader.is_open:
-        trigger = _historical_trigger(paper_row)
-        if trigger:
-            result_code, exit_price, candle = trigger
-            elapsed = _elapsed_since_entry(paper_row, candle["timestamp"])
-            pnl_pct = _pnl_pct(paper_row["direction"], paper_row["entry_price"], exit_price)
-            sign = "+" if pnl_pct >= 0 else ""
-            profit_reason = (
-                f"[모의 지정가] {result_code} 체결(서버 중단 중 자동 복구): "
-                f"${paper_row['entry_price']:,.2f} → ${exit_price:,.2f}  ({sign}{pnl_pct:.2f}%)"
-                if result_code.startswith("TP") else ""
-            )
-            loss_reason = (
-                f"[모의 지정가] 손절 체결(서버 중단 중 자동 복구): "
-                f"${paper_row['entry_price']:,.2f} → ${exit_price:,.2f}  ({sign}{pnl_pct:.2f}%)"
-                if result_code == "SL" else ""
-            )
-            if result_code == "SL":
-                loss_reason = _append_loss_analysis(loss_reason, paper_row["id"], elapsed)
-            tid, pnl = paper_trader.close_trade(exit_price, result_code, profit_reason, loss_reason)
-            await _cancel_scheduled_scale_in_after_exit(tid, result_code)
-            risk_mgr.record_trade_result(pnl, result_code)
-            state.add_log(f"[자동 복구] 모의매매 #{tid} {result_code} {pnl:+.2f}%")
-            await _send_trade_event_notification(
-                result_code,
-                {
-                    "direction": paper_row["direction"],
-                    "entry_price": paper_row["entry_price"],
-                    "stop_loss": paper_row.get("stop_loss"),
-                    "take_profit_1": paper_row.get("take_profit_1"),
-                    "take_profit_2": paper_row.get("take_profit_2"),
-                    "exit_price": exit_price,
-                    "pnl_pct": pnl,
-                    "position_size_btc": paper_row.get("size_btc"),
-                    "position_size_percent": paper_row.get("position_size_percent", 100),
-                },
-                "PAPER",
-            )
+    for trader in (paper_trader, vwap_paper_trader):
+        paper_row = get_open_trade(SYMBOL, trade_type="PAPER", vwap=trader.vwap)
+        if paper_row and trader.is_open:
+            trigger = _historical_trigger(paper_row)
+            if trigger:
+                result_code, exit_price, candle = trigger
+                elapsed = _elapsed_since_entry(paper_row, candle["timestamp"])
+                pnl_pct = _pnl_pct(paper_row["direction"], paper_row["entry_price"], exit_price)
+                sign = "+" if pnl_pct >= 0 else ""
+                profit_reason = (
+                    f"[모의 지정가] {result_code} 체결(서버 중단 중 자동 복구): "
+                    f"${paper_row['entry_price']:,.2f} → ${exit_price:,.2f}  ({sign}{pnl_pct:.2f}%)"
+                    if result_code.startswith("TP") else ""
+                )
+                loss_reason = (
+                    f"[모의 지정가] 손절 체결(서버 중단 중 자동 복구): "
+                    f"${paper_row['entry_price']:,.2f} → ${exit_price:,.2f}  ({sign}{pnl_pct:.2f}%)"
+                    if result_code == "SL" else ""
+                )
+                if result_code == "SL":
+                    loss_reason = _append_loss_analysis(loss_reason, paper_row["id"], elapsed)
+                tid, pnl = trader.close_trade(exit_price, result_code, profit_reason, loss_reason)
+                await _cancel_scheduled_scale_in_after_exit(tid, result_code)
+                risk_mgr.record_trade_result(pnl, result_code)
+                state.add_log(f"[자동 복구] 모의매매 #{tid} {result_code} {pnl:+.2f}%")
+                await _send_trade_event_notification(
+                    result_code,
+                    {
+                        "direction": paper_row["direction"],
+                        "entry_price": paper_row["entry_price"],
+                        "stop_loss": paper_row.get("stop_loss"),
+                        "take_profit_1": paper_row.get("take_profit_1"),
+                        "take_profit_2": paper_row.get("take_profit_2"),
+                        "exit_price": exit_price,
+                        "pnl_pct": pnl,
+                        "position_size_btc": paper_row.get("size_btc"),
+                        "position_size_percent": paper_row.get("position_size_percent", 100),
+                    },
+                    "PAPER",
+                )
 
     plan_row = get_open_trade(SYMBOL, trade_type="PLAN")
     if plan_row:
@@ -2640,6 +2736,7 @@ async def startup_event():
         state.plan_trade_id = existing_plan["id"]
         state.plan_trade_data = _trade_data_from_row(existing_plan)
     paper_trader.restore_from_db()
+    vwap_paper_trader.restore_from_db()
     if _restore_open_scheduled_scale_in():
         state.add_log("[자동 복구] 기존 추가 진입 계획 유지 · 현재 평단보다 좋은 가격만 추적")
     await _reconcile_missed_exits()
@@ -2697,6 +2794,9 @@ def _status_payload() -> dict:
         "api_configured": private_client is not None,
         "gmail_notification_enabled": state.auto_trade_enabled and gmail_is_configured(),
         "paper_position": _paper_position_payload(),
+        "vwap_paper_position": _paper_position_payload(vwap_paper_trader),
+        "vwap_signal": dict(_vwap_session_signal),
+        "volume_session_signal": dict(_volume_session_signal),
         "paper_account": _paper_account_payload(),
         "pending_entry": _pending_entry_payload(),
     }
@@ -2935,7 +3035,7 @@ async def emergency_stop():
     msg = state.add_log(f"[긴급정지] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} — 자동매매 차단됨")
     await manager.broadcast({"type": "log", "data": {"message": msg}})
     await manager.broadcast({"type": "status", "data": _status_payload()})
-    has_pos = bool(state.open_trade_data or state.cached_positions or paper_trader.is_open)
+    has_pos = bool(state.open_trade_data or state.cached_positions or paper_trader.is_open or vwap_paper_trader.is_open)
     return {"ok": True, "has_position": has_pos}
 
 
@@ -2985,8 +3085,10 @@ async def emergency_close():
             await manager.broadcast({"type": "log", "data": {"message": msg}})
     state.pending_live_order_id = None
     state.pending_live_order = None
-    if paper_trader.is_open and state.last_price:
-        tid, pnl = paper_trader.force_close(state.last_price)
+    for trader in (paper_trader, vwap_paper_trader):
+        if not trader.is_open or not state.last_price:
+            continue
+        tid, pnl = trader.force_close(state.last_price)
         risk_mgr.record_trade_result(pnl, "EMERGENCY_CLOSE")
         msg = state.add_log(f"[모의매매 긴급청산] #{tid}  PnL={pnl:+.2f}%")
         await manager.broadcast({"type": "log", "data": {"message": msg}})
@@ -3091,11 +3193,12 @@ async def place_paper_pending_order(payload: PaperPendingOrderPayload):
 
 async def close_position():
     if state.trading_mode == "PAPER_TRADING":
-        if not paper_trader.is_open or not state.last_price:
+        trader = paper_trader if paper_trader.is_open else vwap_paper_trader
+        if not trader.is_open or not state.last_price:
             return {"ok": False, "error": "진행 중인 모의 포지션이 없습니다"}
         state.pending_paper_order = None
         _scheduled_analysis_runs.clear()
-        tid, pnl = paper_trader.force_close(state.last_price)
+        tid, pnl = trader.force_close(state.last_price)
         risk_mgr.record_trade_result(pnl, "MANUAL_CLOSE")
         msg = state.add_log(f"[모의매매 수동청산] #{tid} PnL={pnl:+.2f}%")
         await manager.broadcast({"type": "log", "data": {"message": msg}})

@@ -131,7 +131,7 @@ export function TradeLogTable({ trades, pendingEntry, currentPrice }) {
               const resultLabel = pnl == null ? '진행중' : pnl >= 0 ? '수익' : '손실'
               return (
                 <tr key={t.id}>
-                  <td>{t.trade_type}</td>
+                  <td>{t.trade_type === 'PAPER' ? (t.vwap_session ? 'VWAP' : 'BASIC') : t.trade_type}</td>
                   <td>{toKst(t.entry_time)}</td>
                   <td className={dirTone}>{t.direction}</td>
                   <td>{money(t.entry_price)}</td>

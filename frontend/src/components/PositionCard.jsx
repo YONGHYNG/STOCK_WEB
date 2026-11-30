@@ -30,7 +30,7 @@ export function PositionCard({ account, positions, status, price, signal, trades
   const [credentials, setCredentials] = useState({ api_key: '', secret_key: '', passphrase: '' })
   const [credentialState, setCredentialState] = useState({ saving: false, message: '', ok: false })
   const btc = positions.find((p) => p.symbol === 'BTCUSDT')
-  const openPaperTrade = trades.find((trade) => trade.trade_type === 'PAPER' && trade.exit_price == null)
+  const openPaperTrade = trades.find((trade) => trade.trade_type === 'PAPER' && !trade.vwap_session && trade.exit_price == null)
   const paper = status?.paper_position ?? (openPaperTrade ? {
     direction: openPaperTrade.direction,
     entry_price: openPaperTrade.entry_price,

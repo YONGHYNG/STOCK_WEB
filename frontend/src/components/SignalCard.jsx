@@ -39,7 +39,7 @@ function paperGrossPnl(direction, entry, current) {
 }
 
 export function SignalCard({ signal, price, status, positions = [], trades = [] }) {
-  const openTrade = trades.find((trade) => trade.trade_type !== 'PLAN' && trade.exit_price == null)
+  const openTrade = trades.find((trade) => trade.trade_type !== 'PLAN' && !trade.vwap_session && trade.exit_price == null)
   const openPaperTrade = openTrade?.trade_type === 'PAPER' ? openTrade : null
   const openLiveTrade = openTrade?.trade_type === 'LIVE' ? openTrade : null
   const paper = status?.paper_position ?? (openPaperTrade ? {
@@ -146,6 +146,9 @@ export function SignalCard({ signal, price, status, positions = [], trades = [] 
   ]
   const activePositionMetrics = hasPaper ? positionMetrics : hasLive ? livePositionMetrics : []
   const metrics = [...activePositionMetrics, ...signalMetrics]
+  const vwapPosition = status?.vwap_paper_position
+  const vwapSignal = status?.vwap_signal
+  const volumeSignal = status?.volume_session_signal
 
   return (
     <div className="signal-card">
@@ -160,6 +163,19 @@ export function SignalCard({ signal, price, status, positions = [], trades = [] 
       </div>
       <div className={`signal-card__metrics ${hasPosition ? 'signal-card__metrics--position' : 'signal-card__metrics--signal'}`}>
         {metrics.map((m) => <Metric key={m.label} {...m} />)}
+        <Metric
+          label="기존 Volume Event"
+          value={volumeSignal?.direction === 'NO_TRADE' ? '타점 대기' : volumeSignal?.direction ?? '세션 대기'}
+          tone={toneClass(volumeSignal?.direction)}
+        />
+        <Metric
+          label="VWAP 모멘텀"
+          value={vwapPosition
+            ? `PAPER ${vwapPosition.direction} · 진입 ${money(vwapPosition.entry_price)}`
+            : vwapSignal?.direction ?? '세션 대기'}
+          tone={toneClass(vwapPosition?.direction ?? vwapSignal?.direction)}
+        />
+        {vwapSignal?.reasons?.[0] && <Metric label="VWAP 30분 예측" value={vwapSignal.reasons[0]} />}
       </div>
     </div>
   )

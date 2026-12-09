@@ -127,7 +127,7 @@ def sync_fills(api, db, symbol, since, until, pages):
 
 
 def collect(api, db, requested, timeframes, days, *, recent=False, derivatives=False,
-            liquidation_pages=0, fill_pages=0, retention_days=3):
+            liquidation_pages=0, fill_pages=0, retention_days=3, prioritize_turnover=False):
     active = discover(api, db)
     if requested:
         unknown = requested - active.keys()
@@ -138,7 +138,11 @@ def collect(api, db, requested, timeframes, days, *, recent=False, derivatives=F
     since = until - days * DAY_MS
     failures = 0
     try:
-        count = save_tickers(db, api.classic("tickers"), active)
+        tickers = api.classic("tickers")
+        count = save_tickers(db, tickers, active)
+        if prioritize_turnover:
+            turnover = {row["symbol"]: number(row.get("usdtVolume")) or 0 for row in tickers}
+            active = dict(sorted(active.items(), key=lambda item: (-turnover.get(item[0], 0), item[0])))
         logging.info("Active collection universe: %s, ticker rows: %s", len(active), count)
         if count < len(active):
             logging.warning("Some active contracts have no ticker")

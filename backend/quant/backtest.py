@@ -112,25 +112,31 @@ class Portfolio:
     def enter(self, symbol, side, price, liquidity, stamp, cfg, strategy, *, maker=False, spread_bps=0,
               correlation=None):
         equity = self.equity()
-        if (self.halted or symbol in self.positions or len(self.positions) >= cfg.max_positions or equity <= 0
-                or self.check_daily_limit(cfg)):
-            return
+        if self.halted:
+            return "halted"
+        if symbol in self.positions:
+            return "held"
+        if len(self.positions) >= cfg.max_positions:
+            return "position_limit"
+        if equity <= 0 or self.check_daily_limit(cfg):
+            return "daily_loss"
         if correlation and any(
             correlation(symbol, other) * side * position.side >= cfg.max_correlation
             for other, position in self.positions.items()
         ):
-            return
+            return "correlation_limit"
         gross = sum(p.qty * self.marks.get(s, p.price) for s, p in self.positions.items())
         notional = min(equity * cfg.allocation * cfg.leverage,
                        equity * min(cfg.leverage, cfg.max_exposure) - gross, liquidity * cfg.participation)
         if notional <= 0 or not isfinite(notional):
-            return
+            return "exposure_or_liquidity"
         fill = price if maker else price * (1 + side * (cfg.slippage + spread_bps / 20_000))
         if fill <= 0:
-            return
+            return "invalid_quote"
         fee = notional * (cfg.maker_fee if maker else cfg.taker_fee)
         self.cash -= fee
         self.positions[symbol] = Position(side, notional / fill, fill, fee, stamp, strategy)
+        return "opened"
 
 
 def risk_exit(position, opening, low, high, cfg):

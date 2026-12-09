@@ -1,6 +1,8 @@
 # AI Trading Workspace - 멀티 타임프레임 / Windows / PyCharm용
 
-BTCUSDT 선물 매매 판단 프로그램 기본 구조입니다.
+Bitget USDT 무기한 선물의 멀티에셋 퀀트 연구·모의투자 시스템입니다.
+
+Windows에서 `Start-Trading-AI.bat`을 실행하면 **Bitget 퀀트 거래실**이 기본으로 열립니다. 주소는 `http://127.0.0.1:8010`이며 공개 시세 수집과 모의계좌를 시작합니다. 첫 화면에서 평가자산, 누적 순손익, 실현 손익, 전략 수식, 진입 후보와 실제 보유 종목을 확인할 수 있습니다.
 
 ## 멀티에셋 연구 데이터 수집
 
@@ -42,7 +44,7 @@ python -m backend.quant.research --symbols BTCUSDT ETHUSDT --days 7 --walk-forwa
 # 캔들 수집과 별도로 티커를 최소 30초 간격으로 갱신
 python -m backend.quant watch --tickers-only --interval 30
 # 로컬 브라우저에서 http://127.0.0.1:8010 접속
-python -m backend.quant.dashboard
+python -m backend.quant.dashboard --collect
 # 같은 DB에서 별도로 모의투자를 시작할 때 사용
 python -m backend.quant.dashboard --paper --settings .\paper-settings.json
 ```
@@ -338,7 +340,7 @@ AI 분석 근거 로그
 
 ## Windows 실행 방법
 
-가장 간단한 실행 방법은 프로젝트 루트의 `Start-Trading-AI.bat`을 더블클릭하는 것입니다. 서버가 꺼져 있으면 자동 실행하고, 이미 실행 중이면 중복 실행하지 않은 채 대시보드만 브라우저로 엽니다.
+프로젝트 루트의 `Start-Trading-AI.bat`은 퀀트 거래실을 실행합니다. `--collect`로 실행하면 별도 `watch` 없이 전체 종목 티커와 선택 시간봉을 갱신합니다. 초기에는 확정 봉이 확보되는 순서대로 후보를 표시합니다. 기존 BTCUSDT 웹 화면은 아래의 `python -m api.main`으로 별도 실행할 수 있습니다. Electron은 실행 중인 퀀트 거래실에 연결합니다.
 
 압축을 풀고 PyCharm에서 폴더를 엽니다.
 

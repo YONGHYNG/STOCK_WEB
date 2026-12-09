@@ -82,7 +82,7 @@ class SystemTests(unittest.TestCase):
         row = dict(symbol="A", timestamp=60_001, price=100, bid=99.99, ask=100.01,
                    available_ms=60_000, turnover=10_000_000, direction="LONG",
                    spread_bps=2, strategy="momentum", reason="momentum entry conditions met")
-        cycle(self.db, [row], 60_001)
+        self.assertEqual(cycle(self.db, [row], 60_001), {"A": "opened"})
         with connect(self.path) as restarted:
             self.assertIn("A", report(restarted)["positions"])
             cycle(restarted, [row], 60_002, stop=True)
@@ -92,6 +92,8 @@ class SystemTests(unittest.TestCase):
         self.assertFalse(saved["positions"])
         self.assertEqual(len(saved["journal"]), 1)
         self.assertEqual(saved["journal"][0]["reason"], "emergency")
+        self.assertAlmostEqual(saved["net_pnl"], saved["realized_pnl"])
+        self.assertEqual(saved["unrealized_pnl"], 0)
 
     def test_dashboard_http_and_control(self):
         app = create_app(self.path, paper_settings={})
@@ -107,8 +109,14 @@ class SystemTests(unittest.TestCase):
                         break
                     time.sleep(.02)
                 self.assertTrue(server.started)
-                self.assertIn("종목 스캐너", client.get(base + "/", timeout=3).text)
-                self.assertIn("rows", client.get(base + "/scanner", timeout=3).json())
+                html = client.get(base + "/", timeout=3).text
+                self.assertIn("종목 스캐너", html)
+                self.assertIn("종목 선택 기준", html)
+                self.assertIn("누적 순손익", html)
+                scanner = client.get(base + "/scanner", timeout=3).json()
+                self.assertIn("rows", scanner)
+                self.assertIn("ROC", scanner["formula"])
+                self.assertEqual(scanner["timeframe"], "5m")
                 self.assertEqual(client.post(base + "/paper/halt", timeout=3).status_code, 403)
                 stopped = client.post(base + "/paper/halt", headers={"X-Quant-Action": "paper-control"}, timeout=3)
                 self.assertTrue(stopped.json()["halted"])

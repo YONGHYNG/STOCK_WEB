@@ -46,6 +46,7 @@ def _load(db):
 def cycle(db, candidates, now, *, stop=None):
     """One atomic paper cycle. Replay of an observed quote never opens another position."""
     db.execute("BEGIN IMMEDIATE")
+    decisions = {}
     with db:
         cfg, account, seen, through, used = _load(db)
         now = max(now, through)
@@ -96,6 +97,8 @@ def cycle(db, candidates, now, *, stop=None):
             s, ts, price = row["symbol"], row["timestamp"], row["price"]
             same_quote = ts == seen.get(s, 0) and stop is True and s in account.positions
             if not price or not ts or now - ts > 900_000 or (ts <= seen.get(s, 0) and not same_quote) or ts > now:
+                if row["direction"] != "WAIT":
+                    decisions[s] = "held" if s in account.positions else "awaiting_quote"
                 continue
             account.marks[s] = price
             fresh.append(row)
@@ -106,6 +109,8 @@ def cycle(db, candidates, now, *, stop=None):
             side = {"LONG": 1, "SHORT": -1}.get(row["direction"], 0)
             bid, ask = row.get("bid"), row.get("ask")
             if not bid or not ask or not 0 < bid <= ask:
+                if side:
+                    decisions[s] = "invalid_quote"
                 continue
             quote = (bid + ask) / 2
             spread = (ask - bid) / quote * 10_000
@@ -120,19 +125,27 @@ def cycle(db, candidates, now, *, stop=None):
                           if ts - p.opened >= cfg.hold_minutes * 60_000 else "signal" if exit_signal else None)
                 if reason:
                     account.close(s, quote, ts, reason, cfg, spread)
+                    decisions[s] = "closed"
+                else:
+                    decisions[s] = "held"
                 continue
             if (side and row.get("available_ms") and ts >= row["available_ms"]
                     and row["available_ms"] > used.get(s, 0) and spread <= cfg.max_spread_bps):
                 notional_cap = (row["turnover"] or 0) / 288
-                account.enter(s, side, quote, notional_cap, ts, cfg, row["strategy"],
-                              spread_bps=spread, correlation=correlation)
+                decisions[s] = account.enter(s, side, quote, notional_cap, ts, cfg, row["strategy"],
+                                             spread_bps=spread, correlation=correlation)
                 if s in account.positions:
                     used[s] = row["available_ms"]
+            elif side:
+                decisions[s] = ("spread_limit" if spread > cfg.max_spread_bps else "already_used"
+                                if row.get("available_ms", 0) and row["available_ms"] <= used.get(s, 0)
+                                else "awaiting_quote")
         db.executemany("INSERT INTO quant_paper_trades (symbol,strategy,closed_ms,pnl,trade) VALUES (?,?,?,?,?)",
                        ((t["symbol"], t["strategy"], t["closed"], t["pnl"], json.dumps(t)) for t in account.trades))
         account.trades.clear()
         db.execute("UPDATE quant_paper_state SET state=?,tickers=?,funding_through=?,signals=? WHERE id=1",
                    (json.dumps(asdict(account)), json.dumps(seen), now, json.dumps(used)))
+    return decisions
 
 
 def report(db):
@@ -148,6 +161,14 @@ def report(db):
                        for period, pnl, count in db.execute(
                            f"SELECT {expression},SUM(pnl),COUNT(*) FROM quant_paper_trades GROUP BY 1 ORDER BY 1")]
     journal = [json.loads(row) for row, in db.execute("SELECT trade FROM quant_paper_trades ORDER BY id DESC LIMIT 100")]
+    realized, = db.execute("SELECT COALESCE(SUM(pnl),0) FROM quant_paper_trades").fetchone()
+    positions = {}
+    for symbol, position in account.positions.items():
+        mark = account.marks.get(symbol, position.price)
+        positions[symbol] = {**asdict(position), "mark": mark,
+                             "unrealized": position.side * position.qty * (mark - position.price)}
     return {"equity": account.equity(), "cash": account.cash, "halted": account.halted,
+            "net_pnl": account.equity() - cfg.capital, "realized_pnl": realized,
+            "unrealized_pnl": account.equity() - account.cash,
             "daily_locked": account.daily_locked, "settings": asdict(cfg),
-            "positions": {s: asdict(p) for s, p in account.positions.items()}, "pnl": groups, "journal": journal}
+            "positions": positions, "pnl": groups, "journal": journal}

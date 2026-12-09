@@ -2,94 +2,36 @@
 
 import argparse
 import json
-import logging
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from threading import Event, Thread
 
 import uvicorn
-import requests
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, HTMLResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend.config import DATA_DIR
 from backend.quant.backtest import Settings
-from backend.quant.collector import FAILURES, collect, sync_funding, utc_ms
+from backend.quant.collector import utc_ms
 from backend.quant.paper import cycle, initialize, report
-from backend.quant.public_api import DAY_MS, PublicAPI, TIMEFRAMES
+from backend.quant.public_api import TIMEFRAMES
 from backend.quant.research import compare
-from backend.quant.scanner import FORMULAS, scan
-from backend.quant.storage import connect, prune
+from backend.quant.funnel import PipelineSettings
+from backend.quant.pipeline import MarketPipeline
+from backend.quant.scanner import FORMULAS
+from backend.quant.storage import connect
 from backend.quant.strategies import STRATEGIES
-from backend.quant.terminal_data import account_summary, enrich_changes, instrument, inventory
+from backend.quant.terminal_data import account_summary, instrument, inventory
 
 
-def create_app(db_path, timeframe="5m", strategy="momentum", interval=60, paper_settings=None, auto_collect=False):
+def create_app(db_path, timeframe="5m", strategy="momentum", interval=None, paper_settings=None, auto_collect=False):
     db_path = db_path.resolve()
     cfg = Settings(**(paper_settings or {}))
     enabled = paper_settings is not None
-    snapshot = {"timestamp": None, "rows": [], "status": "starting"}
-    collection = {"tickers": "starting" if auto_collect else "external", "candles": "starting" if auto_collect else "external"}
-    stop = Event()
+    runtime = MarketPipeline(db_path, auto_collect=auto_collect, enabled=enabled,
+                             logic=lambda: (timeframe, strategy, cfg))
     uri = db_path.as_uri() + "?mode=ro"
-
-    def collect_market(candles):
-        next_prune = 0
-        feed = "candles" if candles else "tickers"
-        while not stop.is_set():
-            try:
-                with connect(db_path) as db, requests.Session() as session:
-                    collection[feed] = "collecting"
-                    frame, active = timeframe, strategy
-                    history_days = 4 if active in {"probability", "regime_switch"} else 1
-                    frames = [frame, *(other for other in TIMEFRAMES if other != frame)] if candles else []
-                    failures = collect(PublicAPI(session), db, set(), frames, history_days,
-                                       recent=True, prioritize_turnover=candles, primary_frame=frame)
-                    collection[feed] = "partial" if failures else "ready"
-                    now = utc_ms()
-                    if not candles and now >= next_prune:
-                        prune(db, now, 3)
-                        next_prune = now + 3_600_000
-            except Exception:
-                collection[feed] = "error"
-                logging.exception("Public market refresh failed")
-            stop.wait(60)
-
-    def update():
-        nonlocal snapshot
-        last_funding_refresh = 0
-        while not stop.is_set():
-            try:
-                now = utc_ms()
-                active, frame = strategy, timeframe
-                with closing(sqlite3.connect(uri, uri=True, timeout=15)) as db:
-                    db.execute("BEGIN")
-                    rows = scan(db, now, timeframe=frame, strategy=active, settings=cfg)
-                    enrich_changes(db, rows, now)
-                decisions = {}
-                if enabled and not stop.is_set():
-                    with closing(sqlite3.connect(db_path, timeout=15)) as db:
-                        if now - last_funding_refresh >= 300_000:
-                            state, = db.execute("SELECT state FROM quant_paper_state WHERE id=1").fetchone()
-                            positions = json.loads(state)["positions"]
-                            with requests.Session() as session:
-                                api = PublicAPI(session)
-                                for symbol, position in positions.items():
-                                    try:
-                                        sync_funding(api, db, symbol, max(position["opened"], now - 3 * DAY_MS))
-                                    except FAILURES:
-                                        logging.exception("Paper funding refresh failed for %s", symbol)
-                            last_funding_refresh = now
-                        if (active, frame) == (strategy, timeframe):
-                            decisions = cycle(db, rows, now)
-                snapshot = {"timestamp": now, "rows": rows, "status": "ready", "decisions": decisions,
-                            "scanned_strategy": active, "scanned_timeframe": frame}
-            except Exception as exc:
-                logging.exception("Quant dashboard refresh failed")
-                snapshot = {**snapshot, "status": str(exc)}
-            stop.wait(interval)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -99,19 +41,13 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=60, paper_
                 initialize(db, paper_settings, utc_ms())
                 settings, = db.execute("SELECT settings FROM quant_paper_state WHERE id=1").fetchone()
                 cfg = Settings(**json.loads(settings))
-        stop.clear()
-        workers = [Thread(target=update, daemon=True, name="quant-scanner")]
-        if auto_collect:
-            workers.extend(Thread(target=collect_market, args=(candles,), daemon=True,
-                                  name="quant-candles" if candles else "quant-tickers") for candles in (True, False))
-        for worker in workers:
-            worker.start()
+            if interval is not None:
+                runtime.options = PipelineSettings(analysis_seconds=interval, precision_seconds=interval)
+            runtime.start(db)
         try:
             yield
         finally:
-            stop.set()
-            for worker in workers:
-                worker.join(timeout=1)
+            await runtime.close()
 
     app = FastAPI(title="Bitget Quant Research", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -133,9 +69,12 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=60, paper_
         with closing(sqlite3.connect(uri, uri=True)) as db:
             ws = db.execute("SELECT state,observed_ms FROM quant_feed_status WHERE feed='public_websocket'").fetchone()
         websocket = ("unreported" if ws is None else "stale" if utc_ms() - ws[1] > 90_000 else ws[0])
+        snapshot = runtime.public_snapshot()
+        metrics = runtime.metrics()
+        metrics["tradable"] = sum(row["direction"] != "WAIT" for row in snapshot["rows"])
         return {**snapshot, "timeframe": timeframe, "strategy": strategy, "formula": FORMULAS[strategy],
                 "scanned_formula": FORMULAS[snapshot.get("scanned_strategy", strategy)],
-                "collection": dict(collection), "websocket": websocket,
+                "collection": dict(runtime.collection), "websocket": websocket, "pipeline": metrics,
                 "filters": {"minimum_turnover": cfg.minimum_turnover, "max_spread_bps": cfg.max_spread_bps}}
 
     @app.get("/paper")
@@ -154,7 +93,7 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=60, paper_
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.execute("BEGIN")
             result = instrument(db, symbol, frame, utc_ms())
-        current = snapshot
+        current = runtime.snapshot
         minutes = TIMEFRAMES.get(current.get("scanned_timeframe"), 0) // 60_000
         if current.get("scanned_strategy") == "probability" and minutes in {5, 10, 15, 30, 60}:
             row = next((r for r in current["rows"] if r["symbol"] == symbol and r.get("p_up") is not None), None)
@@ -168,7 +107,7 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=60, paper_
     @app.get("/terminal/data")
     def terminal_inventory():
         with closing(sqlite3.connect(uri, uri=True)) as db:
-            return {"tables": inventory(db), "collection": dict(collection)}
+            return {"tables": inventory(db), "collection": dict(runtime.collection)}
 
     @app.get("/terminal/strategies")
     def terminal_strategies():
@@ -207,14 +146,30 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=60, paper_
                     item["recent_trades"] = item.pop("trades")[-100:]
             return result
 
+    @app.post("/terminal/pipeline-settings")
+    def pipeline_settings(request: Request, payload: dict):
+        if request.headers.get("X-Quant-Action") != "paper-control":
+            raise HTTPException(403, "Missing terminal control header")
+        try:
+            options = PipelineSettings(**payload)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        runtime.configure(options)
+        return runtime.metrics()
+
     @app.post("/paper/halt")
     def halt(request: Request, enabled_stop: bool = True):
         if not enabled:
             raise HTTPException(409, "Paper mode disabled")
         if request.headers.get("X-Quant-Action") != "paper-control":
             raise HTTPException(403, "Missing paper control header")
+        now = utc_ms()
+        rows = runtime.public_snapshot()["rows"] if enabled_stop else []
+        if auto_collect:
+            rows = [r for r in rows if r["timestamp"] is not None
+                    and now - r["timestamp"] <= runtime.options.market_seconds*3000]
         with closing(sqlite3.connect(db_path, timeout=15)) as db:
-            cycle(db, snapshot["rows"] if enabled_stop else [], utc_ms(), stop=enabled_stop)
+            cycle(db, rows, now, stop=enabled_stop, missing_quote_fallback=not auto_collect)
         return {"halted": enabled_stop}
 
     return app
@@ -225,14 +180,14 @@ def main():
     parser.add_argument("--db", type=Path, default=DATA_DIR / "quant_market.db")
     parser.add_argument("--timeframe", choices=TIMEFRAMES, default="5m")
     parser.add_argument("--strategy", choices=[s for s in STRATEGIES if s != "pair"], default="momentum")
-    parser.add_argument("--interval", type=int, default=60)
+    parser.add_argument("--interval", type=int)
     parser.add_argument("--port", type=int, default=8010)
     parser.add_argument("--paper", action="store_true")
     parser.add_argument("--collect", action="store_true")
     parser.add_argument("--settings", type=Path)
     args = parser.parse_args()
-    if args.interval < 5 or not 1 <= args.port <= 65535:
-        parser.error("Require --interval >= 5 and a valid port")
+    if (args.interval is not None and not 5 <= args.interval <= 300) or not 1 <= args.port <= 65535:
+        parser.error("Require --interval in 5–300 and a valid port")
     options = json.loads(args.settings.read_text(encoding="utf-8")) if args.settings else {}
     app = create_app(args.db, args.timeframe, args.strategy, args.interval, options if args.paper else None,
                      auto_collect=args.collect)

@@ -43,7 +43,12 @@ def _load(db):
     return Settings(**json.loads(settings)), Portfolio(**fields), json.loads(seen), funding_through, json.loads(signals)
 
 
-def cycle(db, candidates, now, *, stop=None):
+def positions_open(db):
+    state, = db.execute("SELECT state FROM quant_paper_state WHERE id=1").fetchone()
+    return json.loads(state)["positions"]
+
+
+def cycle(db, candidates, now, *, stop=None, missing_quote_fallback=True):
     """One atomic paper cycle. Replay of an observed quote never opens another position."""
     db.execute("BEGIN IMMEDIATE")
     decisions = {}
@@ -83,7 +88,7 @@ def cycle(db, candidates, now, *, stop=None):
 
         candidates = list(candidates)
         scanned = {row["symbol"] for row in candidates}
-        for s in account.positions.keys() - scanned:
+        for s in account.positions.keys() - scanned if missing_quote_fallback else ():
             ticker = db.execute(
                 "SELECT timestamp,last_price,bid,ask,spread_bps FROM tickers "
                 "WHERE symbol=? AND timestamp<=? ORDER BY timestamp DESC LIMIT 1", (s, now)
@@ -106,7 +111,8 @@ def cycle(db, candidates, now, *, stop=None):
         for row in fresh:
             s, ts, price = row["symbol"], row["timestamp"], row["price"]
             seen[s] = ts
-            side = {"LONG": 1, "SHORT": -1}.get(row["direction"], 0)
+            direction = row.get("management_direction", row["direction"]) if s in account.positions else row["direction"]
+            side = {"LONG": 1, "SHORT": -1}.get(direction, 0)
             bid, ask = row.get("bid"), row.get("ask")
             if not bid or not ask or not 0 < bid <= ask:
                 if side:

@@ -20,14 +20,18 @@ def number(value):
 
 
 class PublicAPI:
-    def __init__(self, session):
+    def __init__(self, session, budget=None):
         self.session = session
         self.next_request = 0.0
+        self.budget = budget
 
     def _get(self, path, params):
         for attempt in range(4):
-            time.sleep(max(0, self.next_request - time.monotonic()))
-            self.next_request = time.monotonic() + 0.25
+            if self.budget is None:
+                time.sleep(max(0, self.next_request - time.monotonic()))
+                self.next_request = time.monotonic() + 0.25
+            else:
+                self.budget.wait(path)
             retry_after = 0
             try:
                 response = self.session.get(
@@ -36,6 +40,8 @@ class PublicAPI:
                 if response.status_code == 429:
                     retry_after = response.headers.get("Retry-After", "")
                     retry_after = int(retry_after) if retry_after.isdecimal() else 0
+                    if self.budget is not None:
+                        self.budget.cooldown(max(retry_after, 2 ** attempt))
                 response.raise_for_status()
                 payload = response.json()
                 if payload["code"] == "00000":

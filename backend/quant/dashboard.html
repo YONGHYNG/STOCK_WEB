@@ -30,6 +30,7 @@
     <section id="dashboard" class="view">
       <div class="headline"><div><h1>시장 대시보드</h1><p id="overview">Bitget · USDT 무기한 선물</p></div><button data-view="scanner" class="control">시장 스캐너 열기</button></div>
       <div id="kpis" class="kpis"></div>
+      <article class="panel pipeline-panel"><div class="panel-head"><h2>스캐너 처리 현황</h2><span>시장 → 유동성 → 전략 → 정밀 → 모의매매</span></div><div id="pipeline-metrics" class="pipeline-metrics"></div></article>
       <div class="dashboard-grid">
         <article class="panel wide"><div class="panel-head"><h2>누적 모의투자 수익률</h2><span>실현 · UTC</span></div><canvas id="performance-chart" aria-label="누적 모의투자 수익률" role="img"></canvas></article>
         <article class="panel"><div class="panel-head"><h2>시장 방향</h2><span>24시간 변동</span></div><div id="breadth" class="breadth"></div></article>
@@ -114,6 +115,18 @@
         <label>페이지당 종목 <select id="page-size"><option>20</option><option>40</option><option>80</option></select></label>
         <button id="reset-columns">기본 컬럼 복원</button></div></article>
       <article class="panel"><div class="panel-head"><h2>모의계좌 · 위험 기준</h2></div><dl id="server-settings" class="kv"></dl></article></div>
+      <article class="panel gap"><div class="panel-head"><h2>단계별 스캐너 설정</h2><span>변경 시 다음 회차 적용</span></div>
+        <form id="pipeline-settings" class="toolbar">
+          <label>시장 갱신(초) <input type="number" name="market_seconds" min="5" max="300" required></label>
+          <label>2차 분석 주기(초) <input type="number" name="analysis_seconds" min="5" max="300" required></label>
+          <label>정밀 분석 주기(초) <input type="number" name="precision_seconds" min="5" max="300" required></label>
+          <label>1차 후보 <input type="number" name="first_limit" min="1" max="100" required></label>
+          <label>2차 후보 <input type="number" name="second_limit" min="1" max="30" required></label>
+          <label>정밀 후보 <input type="number" name="precision_limit" min="1" max="10" required></label>
+          <label>최소 유지(초) <input type="number" name="dwell_seconds" min="30" max="3600" required></label>
+          <button class="primary">적용</button><span id="pipeline-save" role="status"></span>
+        </form>
+      </article>
     </section>
   </main>
 </body>

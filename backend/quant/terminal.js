@@ -18,6 +18,8 @@ const names = {momentum:'Momentum', mean_reversion:'Mean Reversion', volume_brea
   pair:'Statistical Arbitrage', ma_cross:'SMA Cross', bollinger:'Bollinger Bands', rsi_divergence:'RSI Divergence',
   liquidations:'Liquidations', probability:'Logistic Probability', regime_switch:'HMM Regime Switch'};
 const reasons = {'entry conditions unmet':'진입 조건 미충족', 'missing or stale ticker':'최신 시세 없음',
+  'liquidity shortlist limit':'1차 후보 한도', 'strategy shortlist limit':'2차 후보 한도',
+  'precision shortlist limit':'정밀 후보 한도',
   'liquidity or spread filter':'유동성·스프레드 기준 미충족', 'missing or stale confirmed candle':'확정 봉 수집 대기',
   'insufficient observations or out-of-sample validation':'데이터 또는 검증 부족',
   stop:'손절', take:'익절', emergency:'비상 정지', daily_loss:'일일 손실 한도', timeout:'보유 시간 종료',
@@ -232,7 +234,7 @@ function canvasPlot(id, series, options = {}) {
 
 function renderHeader() {
   const stamps = scan.rows.map(r => r.timestamp).filter(finite);
-  const freshest = stamps.length ? Math.max(...stamps) : null;
+  const freshest = scan.pipeline?.market_timestamp || (stamps.length ? Math.max(...stamps) : null);
   const collecting = scan.collection?.tickers;
   const online = freshest != null && Date.now()-freshest < 180000 && collecting !== 'error';
   node('api-state', online ? '관측 정상' : collecting === 'error' ? '오류' : '확인 대기', online ? 'good' : 'warn');
@@ -273,6 +275,7 @@ function renderDashboard() {
     item.className = tone || '';
   });
   node('overview','Bitget · USDT 무기한 선물 · ' + label(names,scan.scanned_strategy || scan.strategy) + ' · ' + (scan.scanned_timeframe || scan.timeframe || '—'));
+  renderPipeline();
   const daily = paper.pnl?.day || [], rules = paper.pnl?.strategy || [];
   let total = 0;
   const cumulative = daily.map(day => { total += day.pnl; return capital ? total/capital : null; });
@@ -303,6 +306,33 @@ function renderDashboard() {
     candidates.slice(0,8).map(r => [r.symbol,direction(r.direction),fmt(r.price),signed(r.expected_return,pct),
       valueCell(r.decision_detail || label(names,r.strategy),'text')]), {key:c => c[0], action:openInstrument, empty:'진입 조건을 충족한 종목이 없습니다.'});
   table('recent',tradeHeaders,pnlRows((paper.journal || []).slice(0,8)),{action:openInstrument});
+}
+function renderPipeline() {
+  const p = scan.pipeline || {}, ms = v => finite(v) ? fmt(v) + ' ms' : '—';
+  const metrics = [
+    ['전체 시장',p.market,ms(p.market_ms)],
+    ['1차 유동성',p.first,'조건 통과 ' + fmt(p.eligible) + ' · ' + ms(p.filter_ms)],
+    ['2차 분석',p.analyzed,'선정 ' + fmt(p.second) + ' · ' + ms(p.analysis_ms)],
+    ['정밀 분석',p.precision,ms(p.precision_ms)],
+    ['매매 가능',p.tradable,'정밀 판정 통과'],
+    ['보유 종목',p.held,'모의계좌'],
+    ['REST 호출 누적',p.rest_calls,'WS 구독 메시지 ' + fmt(p.ws_messages)],
+    ['CPU',finite(p.cpu_percent) ? fmt(p.cpu_percent) + '%' : '—','서버 프로세스'],
+    ['메모리',finite(p.memory_mib) ? fmt(p.memory_mib) + ' MiB' : '—','서버 RSS · 캐시 ' + fmt(p.cached_windows)],
+  ];
+  const container = el('pipeline-metrics');
+  if (!container.children.length) for (const [label] of metrics) {
+    const tile = document.createElement('div'), title = document.createElement('span');
+    tile.className = 'kpi'; title.textContent = label;
+    tile.append(title,document.createElement('strong'),document.createElement('small'));
+    container.append(tile);
+  }
+  metrics.forEach(([,value,caption],i) => {
+    const [,number,small] = container.children[i].children;
+    const text = value == null ? '—' : String(value);
+    if (number.textContent !== text) number.textContent = text;
+    if (small.textContent !== caption) small.textContent = caption;
+  });
 }
 function renderBreadth(rows) {
   const observations = rows.map(r => r.change_24h).filter(finite);
@@ -504,6 +534,10 @@ function renderSettings() {
     ['레버리지',fmt(settings.leverage)],['최대 포지션',fmt(settings.max_positions)],['노출 상한',pct(settings.max_exposure)],
     ['일일 손실 한도',pct(settings.max_daily_loss)],['최소 24h 거래대금',usd(scan.filters.minimum_turnover)],
     ['최대 스프레드 (bps)',fmt(scan.filters.max_spread_bps)]]);
+  const form = el('pipeline-settings'), active = scan.pipeline?.settings;
+  if (active && !form.dataset.edited) {
+    for (const [name,value] of Object.entries(active)) if (form.elements[name]) form.elements[name].value = value;
+  }
 }
 function renderCurrent() {
   renderHeader();
@@ -551,7 +585,7 @@ async function refresh() {
 let lastDetailRefresh = 0;
 function setRefreshTimer() {
   clearInterval(timer);
-  timer = setInterval(refresh,1000 * ([5,15,30].includes(Number(prefs.refresh)) ? Number(prefs.refresh) : 15));
+  timer = setInterval(refresh,1000 * ([5,15,30].includes(Number(prefs.refresh)) ? Number(prefs.refresh) : 5));
 }
 for (const button of document.querySelectorAll('[data-view]')) {
   button.addEventListener('click', () => { location.hash = button.dataset.view; });
@@ -588,9 +622,22 @@ el('strategy-form').addEventListener('submit', async event => {
     await loadStrategies();
   } catch (error) { node('strategy-result',error.message); }
 });
+el('pipeline-settings').addEventListener('input', () => { el('pipeline-settings').dataset.edited = 'true'; });
+el('pipeline-settings').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = Object.fromEntries(Array.from(new FormData(form), ([key,value]) => [key,Number(value)]));
+  try {
+    scan.pipeline = await request('/terminal/pipeline-settings',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Quant-Action':'paper-control'},body:JSON.stringify(values)});
+    delete form.dataset.edited;
+    node('pipeline-save','저장됨');
+    renderSettings();
+  } catch (error) { node('pipeline-save',error.message); }
+});
 el('backtest-form').addEventListener('submit',runBacktest);
 el('inventory-refresh').addEventListener('click',loadInventory);
-el('refresh-interval').value = Number(prefs.refresh) || 15;
+el('refresh-interval').value = Number(prefs.refresh) || 5;
 el('page-size').value = Number(prefs.pageSize) || 20;
 el('refresh-interval').addEventListener('change',()=> { prefs.refresh = Number(el('refresh-interval').value); savePrefs(); setRefreshTimer(); });
 el('page-size').addEventListener('change',()=> { prefs.pageSize = Number(el('page-size').value); savePrefs(); page = 0; renderScanner(); });

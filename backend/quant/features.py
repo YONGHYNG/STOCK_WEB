@@ -57,6 +57,15 @@ def _observations(db, table, columns, symbol, start, end):
     )
 
 
+def _bucket_observations(db, table, columns, symbol, start, end, step):
+    return pd.read_sql_query(
+        f"SELECT {columns} FROM {table} AS sample WHERE symbol=? AND timestamp IN ("
+        f"SELECT MAX(timestamp) FROM {table} WHERE symbol=? AND timestamp>=? AND timestamp<? "
+        "GROUP BY timestamp / ?) ORDER BY timestamp",
+        db, params=(symbol, symbol, start, end, step),
+    )
+
+
 def _join_observations(frame, observations, step):
     observations = observations.astype({column: "int64" if column == "timestamp" else "float64"
                                         for column in observations.columns})
@@ -72,33 +81,88 @@ def _relative_change(values):
     return (values - previous) / previous.abs().where(previous != 0)
 
 
-def load_features(db: sqlite3.Connection, symbol: str, timeframe: str, start_ms: int, end_ms: int):
-    """Read features for candle opens in [start_ms, end_ms), only once candles close."""
+def candle_window(db: sqlite3.Connection, symbol: str, timeframe: str, start_ms: int, end_ms: int):
+    """Include the indicator warm-up prefix for later market observation joins."""
     if start_ms >= end_ms:
         raise ValueError("start_ms must precede end_ms")
     step = TIMEFRAMES[timeframe]
     start = (start_ms - 34 * step) // DAY_MS * DAY_MS
     end = end_ms // step * step
+    candles = raw_candles(db, symbol, timeframe, start, end)
+    return calculate_candle_window(candles, step)
+
+
+CANDLE_COLUMNS = ["timestamp", "open", "high", "low", "close", "volume", "quote_volume"]
+
+
+def raw_candles(db, symbol, timeframe, start, end):
     candles = pd.read_sql_query(
         "SELECT timestamp, open, high, low, close, volume, quote_volume FROM candles "
         "WHERE symbol=? AND timeframe=? AND timestamp>=? AND timestamp<? ORDER BY timestamp",
         db, params=(symbol, timeframe, start, end),
     )
-    candles = candles.astype({
+    return candles.astype({
         "timestamp": "int64", "open": "float64", "high": "float64", "low": "float64",
         "close": "float64", "volume": "float64", "quote_volume": "float64",
     })
+
+
+def calculate_candle_window(candles, step):
     runs = candles["timestamp"].diff().ne(step).cumsum()
     parts = [candle_indicators(run) for _, run in candles.groupby(runs)]
     frame = pd.concat(parts, ignore_index=True) if parts else candle_indicators(candles)
     frame["available_ms"] = frame["timestamp"] + step
+    return frame
 
-    books = _observations(db, "books", "timestamp, bid_size, ask_size", symbol, start, end)
+
+def incremental_state(frame, step):
+    """Seed recursive indicators from the same contiguous prefix as the batch path."""
+    breaks = frame.index[frame.timestamp.diff().ne(step)]
+    run = frame.loc[breaks[-1]:]
+    close = run.close
+    fast, slow = ema(close, 12), ema(close, 26)
+    day = run.loc[run.timestamp // DAY_MS == run.timestamp.iloc[-1] // DAY_MS]
+    return (len(run), fast.iloc[-1], ema(close, 20).iloc[-1], slow.iloc[-1], ema(fast-slow, 9).iloc[-1],
+            day.volume.sum(), day.quote_volume.sum(), day.timestamp.iloc[0] % DAY_MS == 0)
+
+
+def append_confirmed(frame, candle, step, state):
+    """Append one consecutive confirmed bar. The batch path handles gaps and backfills."""
+    current = candle_indicators(pd.concat([frame[CANDLE_COLUMNS].tail(34), candle],ignore_index=True)).tail(1).copy()
+    count, fast, middle, slow, signal, volume, quote, anchored = state
+    close = current.close.iloc[0]
+    count += 1
+    fast += 2/13*(close-fast)
+    middle += 2/21*(close-middle)
+    slow += 2/27*(close-slow)
+    macd_value = fast-slow
+    signal += .2*(macd_value-signal)
+    current["ema20"] = middle if count>=20 else float("nan")
+    current["macd"] = macd_value if count>=26 else float("nan")
+    current["macd_signal"] = signal if count>=34 else float("nan")
+    current["macd_hist"] = macd_value-signal if count>=34 else float("nan")
+    if frame.timestamp.iloc[-1]//DAY_MS != current.timestamp.iloc[0]//DAY_MS:
+        volume,quote,anchored = 0,0,current.timestamp.iloc[0]%DAY_MS==0
+    volume += current.volume.iloc[0]
+    quote += current.quote_volume.iloc[0]
+    current["vwap_utc"] = quote/volume if anchored and volume>0 else float("nan")
+    current["available_ms"] = current.timestamp+step
+    updated = pd.concat([frame,current],ignore_index=True)
+    return updated, (count,fast,middle,slow,signal,volume,quote,anchored)
+
+
+def market_observations(db, frame, symbol, timeframe, start, end, *, compact=False):
+    step = TIMEFRAMES[timeframe]
+    def observations(table, columns):
+        if compact:
+            return _bucket_observations(db, table, columns, symbol, start, end, step)
+        return _observations(db, table, columns, symbol, start, end)
+
+    books = observations("books", "timestamp, bid_size, ask_size")
     depth = books["bid_size"] + books["ask_size"]
     books["order_book_imbalance"] = (books["bid_size"] - books["ask_size"]) / depth.where(depth > 0)
     frame = _join_observations(frame, books[["timestamp", "order_book_imbalance"]], step)
-    tickers = _observations(db, "tickers", "timestamp, open_interest, funding_rate, spread_bps, turnover_usdt",
-                            symbol, start, end)
+    tickers = observations("tickers", "timestamp, open_interest, funding_rate, spread_bps, turnover_usdt")
     frame = _join_observations(frame, tickers, step)
     consecutive = frame["timestamp"].diff().eq(step)
     frame["oi_change"] = _relative_change(frame["open_interest"]).where(consecutive)
@@ -115,6 +179,16 @@ def load_features(db: sqlite3.Connection, symbol: str, timeframe: str, start_ms:
     frame = frame.merge(flow, on="timestamp", how="left", sort=False)
     frame.insert(0, "symbol", symbol)
     frame.insert(1, "timeframe", timeframe)
+    return frame
+
+
+def load_features(db: sqlite3.Connection, symbol: str, timeframe: str, start_ms: int, end_ms: int):
+    """Read features for candle opens in [start_ms, end_ms), only once candles close."""
+    step = TIMEFRAMES[timeframe]
+    start = (start_ms - 34 * step) // DAY_MS * DAY_MS
+    end = end_ms // step * step
+    frame = candle_window(db, symbol, timeframe, start_ms, end_ms)
+    frame = market_observations(db, frame, symbol, timeframe, start, end)
     return frame.loc[frame["timestamp"] >= start_ms].reset_index(drop=True)
 
 

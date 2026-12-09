@@ -6,6 +6,10 @@ Windows에서 `Start-Trading-AI.bat`을 실행하면 **QUANT TERMINAL**이 열�
 
 터미널에는 대시보드, 시장 스캐너, 퀀트 분석, 전략 관리, 백테스팅, 모의매매, 매매일지, 데이터 관리, 설정 메뉴가 있습니다. 스캐너에서 종목명을 누르면 상세 분석이 열리고, 컬럼 표시·페이지당 행 수·새로 고침 간격은 브라우저에 저장됩니다. 백테스트의 날짜는 UTC 기준이며 종료일은 해당 날짜의 끝 또는 현재까지입니다. `ALL`은 저장된 종목 전체, 쌍 전략은 쉼표로 구분한 두 종목을 받습니다.
 
+기본 대시보드는 **5초 일괄 시세 → 최대 100개 유동성 후보 → 최대 30개 전략 후보 → 최대 10개 정밀 후보**를 사용합니다. 화면의 **설정 → 단계별 스캐너 설정**에서 후보 상한, 주기와 최소 유지 시간을 조정합니다. 서버가 수집하는 기본 예제는 `python -m backend.quant.dashboard --paper --collect`입니다.
+
+동일한 922종목 고정 시세·캔들로 기존 스캐너와 단계별 스캐너를 비교하려면 `python -m backend.quant.benchmark --repeats 3`을 실행합니다. 저장된 데이터로 비교하려면 `--db data/quant_market.db`를 추가합니다. 벤치마크는 모의계좌에 주문하거나 Bitget에 요청을 보내지 않습니다.
+
 ## 멀티에셋 연구 데이터 수집
 
 프로젝트 루트에서 실행한다. 공개 API만 사용하며 기본 저장 경로는 `data/quant_market.db`다. 다른 파일을 사용하려면 명령 앞에 `--db <경로>`를 지정한다.
@@ -53,7 +57,7 @@ python -m backend.quant.dashboard --paper --settings .\paper-settings.json
 
 `paper-settings.json`은 예를 들어 `{"capital": 10000, "leverage": 2, "max_positions": 5, "max_daily_loss": 0.03, "max_exposure": 0.8}`처럼 작성한다. 모의투자 첫 실행에서 설정을 DB에 저장한다. 이후 같은 계좌는 설정 파일 생략 시 저장값을 복구하며, 기존 값과 다른 파일이 지정되면 오류를 반환한다. 백테스트 `--settings`도 같은 설정 키를 사용한다. 전략 진입 기준은 예를 들어 `--strategy-options .\strategies.json`과 `{"momentum":{"threshold":0.004},"ma_cross":{"fast":10,"slow":30}}`으로 바꿀 수 있다.
 
-`--present-cohort` 결과에는 현재까지 생존한 종목을 다시 선택하는 편향이 있다. 기본 모드는 수집 시점에 실제로 관측한 계약 상태부터 진입을 허용한다. 백테스트에는 원하는 전략 이름을 지정하며 `--help`에서 전체 이름을 확인할 수 있다. CLI 기본 선택은 12개 규칙 전략이다. 대시보드 기본값은 `--timeframe 5m --strategy momentum --interval 60`이다. 자동 수집과 별도로 공용 WebSocket 체결·호가 상태를 사용하려면 `stream`을 실행한다.
+`--present-cohort` 결과에는 현재까지 생존한 종목을 다시 선택하는 편향이 있다. 기본 모드는 수집 시점에 실제로 관측한 계약 상태부터 진입을 허용한다. 백테스트에는 원하는 전략 이름을 지정하며 `--help`에서 전체 이름을 확인할 수 있다. CLI 기본 선택은 12개 규칙 전략이다. 대시보드 기본값은 `--timeframe 5m --strategy momentum`이다. `--interval`은 초기 2차·정밀 분석 주기를 함께 지정한다. 같은 DB에서 자동 수집과 별도 `watch`·`stream`을 함께 실행하면 네트워크와 저장 작업이 중복된다.
 
 ---
 

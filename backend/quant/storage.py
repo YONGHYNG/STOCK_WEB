@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS open_interest_history (
 CREATE TABLE IF NOT EXISTS quant_feed_status (
     feed TEXT PRIMARY KEY, state TEXT NOT NULL, observed_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS quant_pipeline_settings (
+    id INTEGER PRIMARY KEY CHECK(id=1), configuration TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS fills (
     symbol TEXT NOT NULL, trade_id TEXT NOT NULL, timestamp INTEGER NOT NULL,
     side TEXT NOT NULL, price REAL NOT NULL, size_base REAL NOT NULL,
@@ -55,6 +58,7 @@ CREATE TABLE IF NOT EXISTS liquidations (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS tickers_time ON tickers(timestamp);
 CREATE INDEX IF NOT EXISTS fills_time ON fills(timestamp);
+CREATE INDEX IF NOT EXISTS fills_symbol_timestamp ON fills(symbol, timestamp);
 CREATE INDEX IF NOT EXISTS books_time ON books(timestamp);
 CREATE INDEX IF NOT EXISTS liquidations_time ON liquidations(timestamp);
 CREATE VIEW IF NOT EXISTS taker_volume_1m AS
@@ -118,18 +122,21 @@ def save_universe(db, rows, observed):
     return active
 
 
+def ticker_values(row):
+    bid, ask = number(row.get("bidPr")), number(row.get("askPr"))
+    spread = (ask - bid) / ((ask + bid) / 2) * 10_000 if bid and ask and 0 < bid <= ask else None
+    return (
+        row["symbol"], int(row["ts"]), number(row.get("lastPr")), number(row.get("usdtVolume")),
+        number(row.get("change24h")), bid, ask, spread, number(row.get("bidSz")),
+        number(row.get("askSz")), number(row.get("holdingAmount")), number(row.get("fundingRate")),
+    )
+
+
 def save_tickers(db, rows, symbols):
-    values = []
-    for row in rows:
-        if row["symbol"] not in symbols:
-            continue
-        bid, ask = number(row.get("bidPr")), number(row.get("askPr"))
-        spread = (ask - bid) / ((ask + bid) / 2) * 10_000 if bid and ask and 0 < bid <= ask else None
-        values.append((
-            row["symbol"], int(row["ts"]), number(row.get("lastPr")), number(row.get("usdtVolume")),
-            number(row.get("change24h")), bid, ask, spread, number(row.get("bidSz")),
-            number(row.get("askSz")), number(row.get("holdingAmount")), number(row.get("fundingRate")),
-        ))
+    return persist_tickers(db, [ticker_values(row) for row in rows if row["symbol"] in symbols])
+
+
+def persist_tickers(db, values):
     with db:
         db.executemany("INSERT OR REPLACE INTO tickers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
     return len(values)

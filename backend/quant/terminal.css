@@ -42,6 +42,11 @@ h3 { font-size: 11px; color: var(--muted); }
 .kpi { min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); }
 .kpi span { display: block; color: var(--muted); font-size: 10.5px; }
 .kpi strong { display: block; font: 650 clamp(12px,1.36vw,20px)/1.45 Consolas, monospace; overflow-wrap: anywhere; }
+.pipeline-panel { margin-bottom: 7px; }
+.pipeline-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(115px,1fr)); }
+.pipeline-metrics .kpi { border: 0; border-right: 1px solid var(--line); border-radius: 0; }
+.pipeline-metrics .kpi strong { font-size: 14px; }
+.pipeline-metrics .kpi small { color: var(--muted); font: 10px Consolas, monospace; }
 .dashboard-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 7px; }
 .dashboard-grid .wide { grid-column: span 2; }
 .two { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; margin-top: 7px; }

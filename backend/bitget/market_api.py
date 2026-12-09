@@ -122,12 +122,6 @@ class BitgetClient:
             )
         return sorted(candles, key=lambda x: x["timestamp"])
 
-    def fetch_latest_candle_rest(self) -> Optional[dict]:
-        candles = self.fetch_recent_candles_rest(2)
-        if not candles:
-            return None
-        return candles[-1]
-
     def fetch_ticker_price(self) -> Optional[float]:
         """현재 마크가(mark price)를 빠르게 조회합니다. 데모 모드면 내부 데모 가격을 반환합니다."""
         if self.demo_mode:
@@ -303,13 +297,6 @@ class BitgetClient:
             ts += interval_ms
         self.demo_price = price
         return candles
-
-    def generate_next_demo_candle(self, last_price: Optional[float] = None) -> dict:
-        if last_price is not None:
-            self.demo_price = float(last_price)
-        candle = self.generate_demo_candles(1)[0]
-        candle["timestamp"] = now_ms()
-        return candle
 
     @staticmethod
     def _to_bitget_granularity(timeframe: str) -> str:

@@ -52,7 +52,6 @@ async function get(path) {
 
 export const tradingApi = {
   getStatus: () => get('/status'),
-  getSignal: () => get('/signal'),
   getTrades: () => get('/trades'),
   getRiskSettings: () => get('/risk-settings'),
   getCredentials: () => get('/credentials'),
@@ -60,12 +59,8 @@ export const tradingApi = {
   disconnectCredentials: () => post('/credentials/disconnect'),
   saveRiskSettings: (settings) => post('/risk-settings', settings),
   setMode: (mode) => post('/mode', { mode }),
-  setAutoTrade: (enabled, threshold) => post('/auto-trade', { enabled, threshold }),
   emergencyStop: () => post('/emergency-stop'),
   emergencyResume: () => post('/emergency-resume'),
   emergencyClose: () => post('/emergency-close'),
-  placeOrder: (side, size) => post('/order', { side, size }),
-  closePosition: () => post('/close-position'),
-  runBacktest: (payload) => post('/backtest', payload),
   testConnection: () => get('/status'),
 }

@@ -294,10 +294,6 @@ def get_paper_account(initial_balance: float = 100.0, leverage: float = 20.0) ->
     return reconcile_paper_account(initial_balance, leverage)
 
 
-def insert_candle(symbol: str, timeframe: str, candle: dict) -> None:
-    insert_candles(symbol, timeframe, [candle])
-
-
 def insert_candles(symbol: str, timeframe: str, candles: Iterable[dict]) -> int:
     rows = [
         (
@@ -548,15 +544,6 @@ def get_first_trade_trigger_candle(
             (symbol, int(entry_timestamp_ms), *params),
         ).fetchone()
         return dict(row) if row else None
-
-
-def update_trade_size(trade_id: int, size_btc: float) -> None:
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE trades SET size_btc=? WHERE id=? AND trade_type='PAPER' AND result='OPEN'",
-            (float(size_btc), int(trade_id)),
-        )
-        conn.commit()
 
 
 def update_paper_trade_position(

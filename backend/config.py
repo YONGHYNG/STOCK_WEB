@@ -5,7 +5,6 @@ from pathlib import Path
 # 데이터와 모델을 프로젝트 내부에 보관합니다.
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
-MODEL_DIR = BASE_DIR / "models"
 DB_PATH = DATA_DIR / "trading.db"
 
 SYMBOL = "BTCUSDT"

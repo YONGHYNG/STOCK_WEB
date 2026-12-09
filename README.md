@@ -59,8 +59,8 @@ python -m backend.quant.dashboard --paper --settings .\paper-settings.json
 # 의존성 설치 (최초 1회)
 pip install -r requirements.txt
 
-# GUI 실행
-python main.py
+# BTCUSDT 웹 대시보드 서버 실행
+python -m api.main
 ```
 
 ---
@@ -139,31 +139,20 @@ python main.py
 ## 파일 구조
 
 ```
-backend/
-  gui.py              - 데스크톱 GUI
-  ai_engine.py        - 멀티타임프레임 분석 엔진
-  bitget_client.py    - Bitget 공개 API
-  bitget_private_client.py - Bitget 인증 API
-  backtester.py       - 백테스트 엔진
-  paper_trader.py     - 모의매매
-  risk_manager.py     - 리스크 안전조건 검사
-  risk_settings.py    - 리스크 설정 저장/로드
-  trading_modes.py    - 매매 모드 열거형
-  database.py         - SQLite CRUD
-  credentials.py      - API 자격증명 저장/로드
-  config.py           - 설정 상수
-api/
-  server.py           - FastAPI 라우터/웹소켓/백그라운드 루프
-  main.py             - 웹 API 서버 실행 진입점
-frontend/
-  src/                - React 웹 대시보드
-data/
-  trading.db          - SQLite DB (캔들, 신호, 거래 기록)
-  credentials.json    - API 키 (로컬 저장)
-  risk_settings.json  - 리스크 설정
+backend/strategy/              BTCUSDT 분석 엔진·백테스트
+backend/bitget/                Bitget 공개·인증 API
+backend/order/paper_trader.py   BTCUSDT 모의매매
+backend/risk/                  리스크 설정·진입 검사
+backend/database.py            BTCUSDT SQLite 저장·조회
+backend/quant/                 멀티에셋 연구 CLI와 로컬 대시보드
+api/main.py                    BTCUSDT 웹 API 서버 진입점
+api/services/                  분석 루프·주문 제어·대시보드 응답
+frontend/src/                  BTCUSDT React 웹 대시보드
+data/trading.db                BTCUSDT 캔들·신호·거래 기록
+data/quant_market.db           멀티에셋 시세·가상계좌 기록
 ```
 
---- 실제 주문은 넣지 않으며, Bitget 실시간 캔들 조회·SQLite 저장·규칙 기반 신호 점수·손절가/익절가·역사적 신고가/신저가 처리를 확인하는 용도입니다.
+멀티에셋 연구 CLI와 대시보드는 공개 시세와 가상계좌만 사용합니다. 기존 BTCUSDT 대시보드에는 별도의 LIVE_TRADING 모드가 있습니다.
 
 ## 포함 기능
 
@@ -326,7 +315,7 @@ GUI 표시:
 신저가 모드: ON
 ```
 
-### 9. PySide6 GUI
+### 9. BTCUSDT 웹 대시보드
 
 화면 표시 항목:
 
@@ -353,16 +342,14 @@ AI 분석 근거 로그
 
 압축을 풀고 PyCharm에서 폴더를 엽니다.
 
-패키지 설치:
+백엔드 패키지 설치와 프론트엔드 빌드:
 
 ```cmd
-scripts\install_windows.bat
-```
-
-실행:
-
-```cmd
-scripts\run_windows.bat
+python -m pip install -r requirements.txt
+cd frontend
+npm ci
+npm run build
+cd ..
 ```
 
 직접 실행:
@@ -397,19 +384,3 @@ python -m backend.notifications.gmail_setup
 
 발신 Gmail 주소와 16자리 앱 비밀번호를 입력하면 테스트 메일을 보내고 `data/gmail_config.json`에 로컬 저장합니다.
 이 파일은 Git에서 제외됩니다. 일반 Gmail 비밀번호를 입력하거나 설정 파일을 Git에 커밋하지 마세요.
-
-## 주요 파일
-
-```text
-backend/config.py       멀티 시간봉, DB 경로, 리스크 설정
-backend/database.py     SQLite 테이블 생성/조회/저장
-backend/indicator.py    RSI, EMA, MACD, ATR 계산
-backend/ai_engine.py    LONG/SHORT 점수, 손절/익절, 신고가/신저가 처리
-backend/gui.py          PySide6 블랙 대시보드 화면
-backend/bitget_client.py Bitget API/데모 모드 분리 구조
-docs/CODEX_PROMPT.md Codex에게 시킬 작업 프롬프트
-```
-
-## 주의사항
-
-이 프로젝트는 투자 조언이나 실제 수익을 보장하지 않습니다. 실제 주문 기능은 포함되어 있지 않습니다. 자동매매를 붙이기 전에는 반드시 백테스트와 모의투자를 먼저 진행해야 합니다.

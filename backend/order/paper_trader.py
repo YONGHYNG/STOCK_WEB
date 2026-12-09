@@ -217,13 +217,6 @@ class PaperTrader:
             exit_fee_rate = TAKER_FEE_RATE,
         )
 
-    def update_open_size(self, size_btc: float) -> None:
-        if not self._open_id or not self._open_data:
-            return
-        size = float(size_btc)
-        db.update_trade_size(self._open_id, size)
-        self._open_data["size"] = size
-
     def scale_in(self, fill_price: float, added_size: float, plan: dict) -> tuple[int, float]:
         """기존 PAPER 포지션에 추가 체결하고 평균단가와 보호가격을 갱신한다."""
         if not self._open_id or not self._open_data:

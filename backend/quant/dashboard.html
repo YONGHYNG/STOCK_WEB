@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bitget 퀀트 연구</title>
+  <style>
+    :root { color-scheme: dark; font: 15px system-ui, sans-serif; background: #121719; color: #e8eee9; }
+    body { margin: 0 auto; padding: 28px 24px; max-width: 1600px; }
+    header, .controls { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    h1 { font-size: clamp(26px, 4vw, 42px); margin: 0; letter-spacing: -.05em; }
+    h2 { margin: 26px 0 12px; font-size: 20px; }
+    #status { color: #a8b6ae; }
+    .panel { background: #191f22; border: 1px solid #333d39; border-radius: 12px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    th, td { padding: 11px 13px; border-bottom: 1px solid #303838; text-align: right; }
+    th { color: #bac7c0; font-size: 12px; background: #202925; }
+    td:first-child, th:first-child, td:nth-child(2), th:nth-child(2) { text-align: left; }
+    .long { color: #9ce7ba; } .short { color: #ffada4; }
+    input, select, button { background: #202925; color: inherit; border: 1px solid #596962; border-radius: 7px; padding: 8px 12px; }
+    button { cursor: pointer; } #halt { border-color: #c87771; }
+    #panels { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
+    #panels section { min-width: 0; } #panels h3 { margin: 8px 0; font-size: 15px; }
+    #feedback { color: #ffada4; }
+  </style>
+</head>
+<body>
+  <header><h1>Bitget 퀀트 연구</h1><span id="status" role="status">시세 분석 중</span></header>
+  <section>
+    <div class="controls"><h2>종목 스캐너</h2>
+      <div><input id="search" type="search" placeholder="종목 검색" aria-label="종목 검색">
+      <select id="direction" aria-label="매매 방향"><option value="">전체 방향</option><option>LONG</option><option>SHORT</option><option>WAIT</option></select></div>
+    </div>
+    <div class="panel"><table id="scanner"></table></div>
+  </section>
+  <section id="paper" hidden>
+    <div class="controls"><h2>모의투자</h2><button id="halt">비상 정지</button></div>
+    <p id="account"></p><p id="feedback" role="status"></p><div id="panels"></div>
+  </section>
+  <script>
+    const el = id => document.getElementById(id);
+    const format = new Intl.NumberFormat('ko-KR', {maximumSignificantDigits: 7});
+    const percent = v => v == null ? '—' : (100 * v).toFixed(2) + '%';
+    const utc = v => v == null ? '—' : new Date(v).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    const show = v => v == null ? '—' : typeof v === 'number' ? format.format(v) : v;
+    const reasons = {
+      'entry conditions unmet': '진입 조건 미충족',
+      'missing or stale ticker': '최신 시세 없음',
+      'liquidity or spread filter': '유동성·스프레드 기준 미충족',
+      'missing or stale confirmed candle': '최신 확정 봉 없음',
+      'insufficient observations or out-of-sample validation': '관측 또는 표본 외 검증 부족'
+    };
+    let rows = [], halted = false;
+    function table(node, headers, values) {
+      node.replaceChildren();
+      const headings = node.createTHead().insertRow();
+      for (const label of headers) {
+        const cell = document.createElement('th');
+        cell.textContent = label;
+        headings.append(cell);
+      }
+      const body = node.createTBody();
+      for (const row of values) {
+        const target = body.insertRow();
+        for (const value of row) {
+          const cell = target.insertCell();
+          cell.textContent = show(value);
+          if (value === 'LONG' || value === 'SHORT') cell.className = value.toLowerCase();
+        }
+      }
+    }
+    function renderScanner() {
+      const term = el('search').value.trim().toUpperCase(), side = el('direction').value;
+      const visible = rows.filter(r => r.symbol.includes(term) && (!side || r.direction === side));
+      table(el('scanner'), ['종목','방향','현재가','24h 거래대금','24h 변동','스프레드 bps','RVOL','RSI','Z-Score',
+        'CVD','OI 변동','펀딩','시장 상태','상승','하락','비용 차감 기대수익','전략','근거','갱신 시각'],
+        visible.map(r => [r.symbol,r.direction,r.price,r.turnover,percent(r.change_24h),r.spread_bps,r.rvol,r.rsi,
+          r.zscore,r.cvd,percent(r.oi_change),percent(r.funding_rate),r.regime,percent(r.p_up),percent(r.p_down),
+          percent(r.expected_return),r.strategy,reasons[r.reason] ?? '전략 진입 조건 충족',utc(r.timestamp)]));
+    }
+    function paperPanel(title, headers, values) {
+      const section = document.createElement('section'), heading = document.createElement('h3');
+      const panel = document.createElement('div'), target = document.createElement('table');
+      heading.textContent = title;
+      panel.className = 'panel';
+      table(target, headers, values);
+      panel.append(target);
+      section.append(heading, panel);
+      el('panels').append(section);
+    }
+    async function refresh() {
+      try {
+        const result = await fetch('/scanner').then(response => response.json());
+        rows = result.rows;
+        el('status').textContent = result.status === 'ready' ? utc(result.timestamp) : '시세 분석 대기 · ' + result.status;
+        renderScanner();
+        const paper = await fetch('/paper').then(response => response.json());
+        if (!paper.enabled) return;
+        el('paper').hidden = false;
+        halted = paper.halted;
+        el('halt').textContent = halted ? '모의투자 재개' : '비상 정지';
+        el('account').textContent = '평가자산 ' + show(paper.equity) + ' USDT · 현금 ' + show(paper.cash) + ' USDT'
+          + (paper.halted ? ' · 비상 정지' : paper.daily_locked ? ' · 일일 손실 한도 도달' : '');
+        el('panels').replaceChildren();
+        paperPanel('보유 포지션', ['종목','방향','진입가','수량'],
+          Object.entries(paper.positions).map(([s,p]) => [s,p.side === 1 ? 'LONG' : 'SHORT',p.price,p.qty]));
+        for (const [key, title] of Object.entries({day:'일별 손익',week:'주별 손익',month:'월별 손익',strategy:'전략별 수익률'}))
+          paperPanel(title, ['구분','손익','거래','수익률'],
+            paper.pnl[key].slice(-20).map(p => [p.period,p.pnl,p.trades,percent(p.return_on_initial)]));
+        paperPanel('최근 체결 일지', ['종목','전략','순손익','사유','청산 시각'],
+          paper.journal.slice(0,20).map(t => [t.symbol,t.strategy,t.pnl,t.reason,utc(t.closed)]));
+      } catch {
+        el('status').textContent = '대시보드 연결 오류';
+      }
+    }
+    el('search').addEventListener('input', renderScanner);
+    el('direction').addEventListener('change', renderScanner);
+    el('halt').addEventListener('click', async () => {
+      el('halt').disabled = true;
+      try {
+        const response = await fetch('/paper/halt?enabled_stop=' + !halted,
+          {method: 'POST', headers: {'X-Quant-Action': 'paper-control'}});
+        el('feedback').textContent = response.ok ? '' : '상태 변경 실패';
+        await refresh();
+      } catch {
+        el('feedback').textContent = '상태 변경 실패';
+      } finally {
+        el('halt').disabled = false;
+      }
+    });
+    refresh();
+    setInterval(refresh, 15000);
+  </script>
+</body>
+</html>

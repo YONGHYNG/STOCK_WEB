@@ -1,0 +1,150 @@
+import socket
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from threading import Thread
+
+import numpy as np
+import pandas as pd
+import requests
+import uvicorn
+
+from backend.quant.backtest import Settings, run
+from backend.quant.dashboard import create_app
+from backend.quant.models import (arima_forecast, direction_study, filtered_hmm_states, fit_hmm,
+                                  fit_ou, garch_volatility, kalman_trend, monte_carlo)
+from backend.quant.paper import cycle, initialize, report
+from backend.quant.research import compare, universe_eligibility
+from backend.quant.storage import connect, save_universe
+from backend.quant.strategies import STRATEGIES
+
+
+def bars():
+    return pd.DataFrame({
+        "timestamp": [0, 60_000, 120_000], "available_ms": [60_000, 120_000, 180_000],
+        "open": [100, 110, 110], "high": [101, 111, 111], "low": [99, 109, 109],
+        "close": [100, 110, 110], "quote_volume": [1_000_000] * 3, "log_return": [0, .1, 0],
+    })
+
+
+class PortfolioTests(unittest.TestCase):
+    def test_next_open_funding_and_shared_exposure(self):
+        frames = {"A": bars(), "B": bars()}
+        signals = {symbol: pd.Series([1, 0, 0]) for symbol in frames}
+        cfg = Settings(max_positions=1, maker_fee=0, taker_fee=0, slippage=0)
+        summary, trades = run(frames, signals, cfg, funding=[(120_000, "A", .001)])
+        self.assertEqual(summary["trades"], 1)
+        self.assertEqual(trades[0]["entry"], 110)
+        self.assertEqual(trades[0]["opened"], 60_000)
+        self.assertAlmostEqual(trades[0]["funding"], -2)
+        self.assertAlmostEqual(summary["ending_equity"], 9998)
+
+    def test_limit_uses_maker_fee_and_stop_precedes_take(self):
+        frame = bars()
+        frame.loc[1, ["open", "high", "low"]] = [100, 115, 90]
+        cfg = Settings(order_type="limit", limit_offset=0, slippage=0, maker_fee=.001, taker_fee=.002)
+        _, trades = run({"A": frame}, {"A": pd.Series([1, 0, 0])}, cfg)
+        self.assertEqual(trades[0]["reason"], "stop")
+        self.assertAlmostEqual(trades[0]["fees"], 2 + 20 * 98.5 * .002)
+
+    def test_pair_does_not_open_single_leg(self):
+        cfg = Settings(max_positions=1)
+        _, trades = run({"A": bars(), "B": bars()}, {"A": pd.Series([1, 0, 0]), "B": pd.Series([-1, 0, 0])},
+                        cfg, strategy="pair")
+        self.assertEqual(trades, [])
+
+
+class SystemTests(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(temp) / "quant.db"
+        self.db = self.enterContext(connect(self.path))
+
+    def test_universe_and_all_strategy_dispatch(self):
+        save_universe(self.db, [{"symbol": "A", "symbolStatus": "normal"}, {"symbol": "B", "symbolStatus": "normal"}], 100)
+        self.assertFalse(universe_eligibility(self.db)("A", 99))
+        self.assertTrue(universe_eligibility(self.db)("A", 100))
+        with self.db:
+            for symbol, spread in (("A", 0), ("B", 2)):
+                for i in range(150):
+                    price = 100 + i / 8 + np.sin(i / 3) + spread
+                    self.db.execute("INSERT INTO candles VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (symbol, "1m", i * 60_000, price, price + 1, price - 1, price, 100, price * 100))
+        result = compare(self.db, ["A", "B"], "1m", 0, 150 * 60_000, STRATEGIES, Settings(),
+                         evaluation_start=100 * 60_000)
+        self.assertEqual(set(result["strategies"]), set(STRATEGIES))
+        self.assertTrue(all(t["opened"] >= 100 * 60_000 for strategy in result["strategies"].values()
+                            for t in strategy["trades"]))
+
+    def test_paper_settings_restart_emergency_and_idempotence(self):
+        initialize(self.db, {}, 1)
+        row = dict(symbol="A", timestamp=60_001, price=100, bid=99.99, ask=100.01,
+                   available_ms=60_000, turnover=10_000_000, direction="LONG",
+                   spread_bps=2, strategy="momentum", reason="momentum entry conditions met")
+        cycle(self.db, [row], 60_001)
+        with connect(self.path) as restarted:
+            self.assertIn("A", report(restarted)["positions"])
+            cycle(restarted, [row], 60_002, stop=True)
+            cycle(restarted, [row], 60_003)
+            saved = report(restarted)
+        self.assertTrue(saved["halted"])
+        self.assertFalse(saved["positions"])
+        self.assertEqual(len(saved["journal"]), 1)
+        self.assertEqual(saved["journal"][0]["reason"], "emergency")
+
+    def test_dashboard_http_and_control(self):
+        app = create_app(self.path, paper_settings={})
+        with socket.socket() as listener, requests.Session() as client:
+            listener.bind(("127.0.0.1", 0))
+            base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+            worker = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+            worker.start()
+            try:
+                for _ in range(100):
+                    if server.started:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(server.started)
+                self.assertIn("종목 스캐너", client.get(base + "/", timeout=3).text)
+                self.assertIn("rows", client.get(base + "/scanner", timeout=3).json())
+                self.assertEqual(client.post(base + "/paper/halt", timeout=3).status_code, 403)
+                stopped = client.post(base + "/paper/halt", headers={"X-Quant-Action": "paper-control"}, timeout=3)
+                self.assertTrue(stopped.json()["halted"])
+                self.assertTrue(client.get(base + "/paper", timeout=3).json()["halted"])
+            finally:
+                server.should_exit = True
+                worker.join(5)
+
+
+class ModelTests(unittest.TestCase):
+    def test_models_with_seeded_series(self):
+        rng = np.random.default_rng(49)
+        error = rng.normal(size=300) / 100
+        series = np.zeros(len(error))
+        for i in range(1, len(error)):
+            series[i] = .7 * series[i - 1] + error[i]
+        self.assertGreater(fit_ou(series)["speed"], 0)
+        self.assertEqual(len(arima_forecast(series, order=(1, 0, 0))), 1)
+        self.assertGreater(garch_volatility(error)[0], 0)
+        states = filtered_hmm_states(fit_hmm(error), error)
+        np.testing.assert_allclose(states.sum(axis=1), 1)
+        self.assertEqual(len(kalman_trend(series)), 300)
+        self.assertEqual(monte_carlo(error, steps=5, paths=4).shape, (4, 5))
+
+    def test_probability_validation_and_causality(self):
+        n = 600
+        signs = np.random.default_rng(27).choice([-1, 1], n)
+        frame = pd.DataFrame({
+            "timestamp": np.arange(n), "available_ms": np.arange(n) + 1, "open": 100,
+            "close": 100 + np.r_[1, signs[:-1]], "log_return": signs, "roc12": signs,
+            "rsi14": signs, "rvol20": signs, "price_z20": signs, "volume_z20": signs,
+        })
+        result, _ = direction_study(frame, train_size=100, test_size=30)
+        self.assertTrue(result.p_up.iloc[:160].isna().all())
+        self.assertTrue(result.p_up.iloc[-1] > .5 if signs[-1] > 0 else result.p_up.iloc[-1] < .5)
+        mutated = frame.copy()
+        mutated.loc[400:, "close"] = 100
+        changed, _ = direction_study(mutated, train_size=100, test_size=30)
+        pd.testing.assert_frame_equal(result.iloc[:399], changed.iloc[:399])

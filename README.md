@@ -2,6 +2,55 @@
 
 BTCUSDT 선물 매매 판단 프로그램 기본 구조입니다.
 
+## 멀티에셋 연구 데이터 수집
+
+프로젝트 루트에서 실행한다. 공개 API만 사용하며 기본 저장 경로는 `data/quant_market.db`다. 다른 파일을 사용하려면 명령 앞에 `--db <경로>`를 지정한다.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m backend.quant universe
+python -m backend.quant backfill --symbols BTCUSDT ETHUSDT --days 1 --derivatives --liquidation-pages 2 --fill-pages 2
+python -m backend.quant backfill --days 7
+python -m backend.quant watch --interval 300
+# 체결·호가는 별도 터미널에서 구독한다.
+python -m backend.quant stream --symbols BTCUSDT ETHUSDT --liquidations
+python -m unittest discover -s tests -v
+python -m unittest discover -s frontend/tests -v
+```
+
+- `backfill`, `watch`에서 `--symbols`를 생략하면 현재 활성 USDT 무기한 계약 전체를 수집한다. 기본 시간봉은 `1m 5m 15m 1H`이며 `--timeframes`로 선택한다.
+- `--days` 기본값은 1일이며 1~3650일로 설정할 수 있다. `watch`는 DB가 비어 있는 종목에서 이 범위를 사용하고, 기존 종목은 마지막 저장 봉을 기준으로 이어받는다. `--interval`은 회차 시작 간 최소 간격이며 기본 300초, 허용 범위 30~86400초다.
+- `--retention-days`는 티커·체결·호가·청산에 적용되며 기본 3일, 허용 범위 1~365일이다. 캔들·OI 이력·펀딩 정산은 계속 보존한다. 같은 DB를 사용하는 수집 프로세스는 동일한 보존 기간으로 실행한다.
+- `--derivatives`는 펀딩 정산·OI 이력을, `--liquidation-pages`는 청산 이력을 추가한다. 청산 페이지 수는 기본 0, 허용 범위 0~1000이며 페이지당 최대 100건을 조회한다. 청산 이력 페이지는 USDT 전체를 받은 후 선택 종목을 거른다. `stream --liquidations`는 USDT 전체 청산을 구독하고 체결·호가 구독은 지정한 최대 20종목에 적용한다.
+- `backfill --fill-pages`는 지정한 1~20종목의 과거 체결을 최신순으로 조회한다. 종목당 기본 0페이지, 최대 1000페이지이며 페이지당 최대 1000건이다. 조회 기간은 요청 일수, 보존 기간, 89일 중 가장 짧은 값으로 제한된다.
+
+[프로젝트 분석 및 수집 설계](docs/멀티에셋_수집기.md) · [연구 데이터베이스 구조](docs/db/데이터베이스.md)
+
+연구 DB에 최근 캔들이 있으면 아래 명령으로 계산된 지표를 JSON Lines로 확인할 수 있다.
+
+```powershell
+python -m backend.quant.features BTCUSDT --timeframe 5m --days 1 --limit 10
+```
+
+### 백테스트·스캐너·모의투자
+
+```powershell
+# 동일한 포트폴리오 조건으로 세 전략 비교
+python -m backend.quant.research --symbols BTCUSDT ETHUSDT --days 7 --timeframe 5m --strategies momentum ma_cross pair
+# 시점별 종목 이력이 없는 과거 구간을 현재 종목 코호트로 탐색
+python -m backend.quant.research --symbols BTCUSDT ETHUSDT --days 7 --walk-forward 2 --present-cohort --strategies momentum probability
+# 캔들 수집과 별도로 티커를 최소 30초 간격으로 갱신
+python -m backend.quant watch --tickers-only --interval 30
+# 로컬 브라우저에서 http://127.0.0.1:8010 접속
+python -m backend.quant.dashboard
+# 같은 DB에서 별도로 모의투자를 시작할 때 사용
+python -m backend.quant.dashboard --paper --settings .\paper-settings.json
+```
+
+`paper-settings.json`은 예를 들어 `{"capital": 10000, "leverage": 2, "max_positions": 5, "max_daily_loss": 0.03, "max_exposure": 0.8}`처럼 작성한다. 모의투자 첫 실행에서 설정을 DB에 저장한다. 이후 같은 계좌는 설정 파일 생략 시 저장값을 복구하며, 기존 값과 다른 파일이 지정되면 오류를 반환한다. 백테스트 `--settings`도 같은 설정 키를 사용한다. 전략 진입 기준은 예를 들어 `--strategy-options .\strategies.json`과 `{"momentum":{"threshold":0.004},"ma_cross":{"fast":10,"slow":30}}`으로 바꿀 수 있다.
+
+`--present-cohort` 결과에는 현재까지 생존한 종목을 다시 선택하는 편향이 있다. 기본 모드는 수집 시점에 실제로 관측한 계약 상태부터 진입을 허용한다. 백테스트에는 원하는 전략 이름을 지정하며 `--help`에서 전체 이름을 확인할 수 있다. 기본 선택은 10개 규칙 전략이다. 대시보드 기본값은 `--timeframe 5m --strategy momentum --interval 60`이다. 다종목 캔들을 계속 최신화하려면 별도 수집 터미널에서 `watch`도 실행한다.
+
 ---
 
 ## 실행 방법

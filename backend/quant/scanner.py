@@ -1,0 +1,72 @@
+"""Rank current public observations and expose unavailable values explicitly."""
+
+import math
+
+import pandas as pd
+
+from backend.quant.backtest import Settings
+from backend.quant.public_api import TIMEFRAMES
+from backend.quant.research import research_frame
+from backend.quant.strategies import RULES, probability, regime_switch
+
+
+def numeric(value):
+    return float(value) if value is not None and pd.notna(value) and math.isfinite(value) else None
+
+
+def scan(db, now, *, timeframe="5m", strategy="momentum", settings=Settings(), max_ticker_age=900_000):
+    rows = db.execute("""
+        SELECT c.symbol, t.timestamp, t.last_price, t.turnover_usdt, t.change_24h, t.spread_bps,
+               t.open_interest, t.funding_rate, t.bid, t.ask
+        FROM contracts c LEFT JOIN tickers t ON t.symbol=c.symbol AND t.timestamp=(
+            SELECT MAX(timestamp) FROM tickers WHERE symbol=c.symbol AND timestamp<=?
+        ) WHERE c.active=1
+    """, (now,))
+    result = []
+    step = TIMEFRAMES[timeframe]
+    for symbol, stamp, price, turnover, change, spread, oi, funding, bid, ask in rows:
+        item = dict(symbol=symbol, timestamp=stamp, price=price, turnover=turnover, change_24h=change,
+                    spread_bps=spread, open_interest=oi, funding_rate=funding, bid=bid, ask=ask,
+                    direction="WAIT", strategy=strategy, p_up=None, p_down=None, expected_return=None,
+                    rvol=None, rsi=None, zscore=None, cvd=None, oi_change=None, regime=None,
+                    available_ms=None, reason="missing or stale ticker")
+        result.append(item)
+        if stamp is None or now - stamp > max_ticker_age or not price or price <= 0:
+            continue
+        if turnover is None or turnover < settings.minimum_turnover or spread is None or spread > settings.max_spread_bps:
+            item["reason"] = "liquidity or spread filter"
+            continue
+        history = 900 if strategy in ("probability", "regime_switch") else 96
+        frame = research_frame(db, symbol, timeframe, now - step * history, now)
+        if frame.empty or now - frame.iloc[-1].available_ms >= step * 2:
+            item["reason"] = "missing or stale confirmed candle"
+            continue
+        row = frame.iloc[-1]
+        item.update(available_ms=int(row.available_ms), rvol=numeric(row.rvol20), rsi=numeric(row.rsi14),
+                    zscore=numeric(row.price_z20), cvd=numeric(row.cvd_observed_utc), oi_change=numeric(row.oi_change))
+        volatility = frame.log_return.rolling(20).std()
+        baseline = volatility.shift().rolling(40, min_periods=30).median().iloc[-1]
+        if pd.notna(baseline) and pd.notna(volatility.iloc[-1]):
+            item["regime"] = "high_volatility" if volatility.iloc[-1] > baseline else "low_volatility"
+        if strategy == "probability":
+            cost = 2 * (settings.taker_fee + settings.slippage) + spread / 10_000
+            signals, estimates, _ = probability(frame, cost)
+            estimate = estimates.iloc[-1]
+            item.update(p_up=numeric(estimate.p_up), p_down=numeric(estimate.p_down))
+            signal = signals.iloc[-1]
+            if pd.notna(signal) and signal != 0:
+                item["expected_return"] = numeric(estimate.expected_long if signal == 1 else estimate.expected_short)
+        elif strategy == "regime_switch":
+            signals, states = regime_switch(frame)
+            signal = signals.iloc[-1]
+            item["regime"] = states.iloc[-1] if pd.notna(states.iloc[-1]) else None
+        else:
+            signal = RULES[strategy](frame).iloc[-1]
+        if pd.isna(signal):
+            item["reason"] = "insufficient observations or out-of-sample validation"
+        elif not signal:
+            item["reason"] = "entry conditions unmet"
+        else:
+            item.update(direction="LONG" if signal == 1 else "SHORT", reason=f"{strategy} entry conditions met")
+    return sorted(result, key=lambda r: (r["direction"] == "WAIT", -(r["expected_return"] or 0),
+                                         -(r["turnover"] or 0), r["symbol"]))

@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS open_interest_history (
     symbol TEXT NOT NULL, timestamp INTEGER NOT NULL, amount_base REAL NOT NULL,
     PRIMARY KEY (symbol, timestamp)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS quant_feed_status (
+    feed TEXT PRIMARY KEY, state TEXT NOT NULL, observed_ms INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fills (
     symbol TEXT NOT NULL, trade_id TEXT NOT NULL, timestamp INTEGER NOT NULL,
     side TEXT NOT NULL, price REAL NOT NULL, size_base REAL NOT NULL,
@@ -60,6 +63,11 @@ CREATE VIEW IF NOT EXISTS taker_volume_1m AS
            SUM(CASE WHEN side = 'sell' THEN size_base ELSE 0 END) AS sell_base
     FROM fills GROUP BY symbol, minute_ms;
 """
+
+
+def save_feed_status(db, feed, state, observed_ms):
+    with db:
+        db.execute("INSERT OR REPLACE INTO quant_feed_status VALUES (?, ?, ?)", (feed, state, observed_ms))
 
 
 @contextmanager

@@ -1,9 +1,10 @@
 # 역할: FastAPI 서버 실행과 라우터 등록을 담당하는 진입점.
 import uvicorn
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import RedirectResponse
 
 from api.routers.dashboard_router import router as dashboard_router
 from api.routers.position_router import router as position_router
@@ -39,6 +40,16 @@ app.include_router(trade_log_router)
 app.include_router(trading_router)
 app.include_router(position_router)
 app.include_router(websocket_router)
+
+
+@app.get("/", include_in_schema=False)
+async def default_dashboard(request: Request):
+    if request.url.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return RedirectResponse("http://127.0.0.1:8010", headers={"Cache-Control": "no-store"})
+    if dashboard_service.frontend_exists():
+        return await dashboard_service.serve_spa()
+    return RedirectResponse("/docs")
+
 
 if dashboard_service.frontend_exists():
     app.mount(

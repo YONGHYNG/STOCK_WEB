@@ -127,7 +127,7 @@ def sync_fills(api, db, symbol, since, until, pages):
 
 
 def collect(api, db, requested, timeframes, days, *, recent=False, derivatives=False,
-            liquidation_pages=0, fill_pages=0, retention_days=3, prioritize_turnover=False):
+            liquidation_pages=0, fill_pages=0, retention_days=3, prioritize_turnover=False, primary_frame=None):
     active = discover(api, db)
     if requested:
         unknown = requested - active.keys()
@@ -150,9 +150,13 @@ def collect(api, db, requested, timeframes, days, *, recent=False, derivatives=F
         failures += 1
         logging.exception("Ticker collection failed")
     for symbol, launch in active.items():
+        candle_until = utc_ms() if recent else until
         for timeframe in timeframes:
             try:
-                sync_candles(api, db, symbol, timeframe, max(since, launch), until, recent=recent)
+                history = days * DAY_MS
+                if primary_frame and timeframe != primary_frame:
+                    history = min(history, 120 * TIMEFRAMES[timeframe])
+                sync_candles(api, db, symbol, timeframe, max(candle_until - history, launch), candle_until, recent=recent)
             except FAILURES:
                 failures += 1
                 logging.exception("Candle collection failed for %s %s", symbol, timeframe)

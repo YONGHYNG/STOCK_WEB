@@ -7,7 +7,7 @@ from websockets.sync.client import connect
 
 from backend.quant.collector import FAILURES, utc_ms
 from backend.quant.public_api import number
-from backend.quant.storage import prune
+from backend.quant.storage import prune, save_feed_status
 
 URL = "wss://ws.bitget.com/v3/ws/public"
 
@@ -74,6 +74,7 @@ def run_stream(db, symbols, liquidation, retention_days, api=None):
     delay = 2
     while True:
         started = time.monotonic()
+        save_feed_status(db, "public_websocket", "connecting", utc_ms())
         try:
             with connect(URL, open_timeout=8, close_timeout=3, max_queue=64) as ws:
                 ws.send(json.dumps({"op": "subscribe", "args": args}))
@@ -102,6 +103,8 @@ def run_stream(db, symbols, liquidation, retention_days, api=None):
                         continue
                     if raw == "pong":
                         pong_deadline = None
+                        if not acknowledgements:
+                            save_feed_status(db, "public_websocket", "connected", utc_ms())
                         continue
                     message = json.loads(raw)
                     if message.get("event") == "error":
@@ -110,17 +113,22 @@ def run_stream(db, symbols, liquidation, retention_days, api=None):
                         arg = message["arg"]
                         acknowledgements.discard((arg["topic"], arg.get("symbol")))
                         if not acknowledgements:
+                            save_feed_status(db, "public_websocket", "connected", utc_ms())
                             logging.info("Bitget stream subscriptions active")
                     try:
                         buffer_message(message, pending, last_books)
                     except (KeyError, TypeError, ValueError) as exc:
                         logging.warning("Skipping malformed WebSocket market data: %s", exc)
         except (WebSocketException, OSError, RuntimeError, ValueError) as exc:
+            save_feed_status(db, "public_websocket", "reconnecting", utc_ms())
             if time.monotonic() - started >= 60:
                 delay = 2
             logging.warning("Bitget stream disconnected, data may be missing. Retry in %ss: %s", delay, exc)
             if api is not None and symbols:
                 sample_rest(api, symbols, pending, last_books)
+        except KeyboardInterrupt:
+            save_feed_status(db, "public_websocket", "stopped", utc_ms())
+            raise
         finally:
             flush(db, pending)
         now = time.monotonic()

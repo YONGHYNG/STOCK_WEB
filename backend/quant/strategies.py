@@ -25,6 +25,16 @@ def volume_breakout(f, window=20, min_rvol=2):
                   high.notna() & f.rvol20.notna())
 
 
+def ema_cross(f):
+    fast = f.close.ewm(span=10, adjust=False, min_periods=10).mean()
+    slow = f.close.ewm(span=30, adjust=False, min_periods=30).mean()
+    return target(fast > slow, fast < slow, slow.notna())
+
+
+def volume_spike(f):
+    return target((f.rvol20 >= 2) & (f.close > f.open), (f.rvol20 >= 2) & (f.close < f.open), f.rvol20.notna())
+
+
 def mean_reversion(f, threshold=2):
     return target(f.price_z20 <= -threshold, f.price_z20 >= threshold, f.price_z20.notna())
 
@@ -109,6 +119,7 @@ def pair_signals(left, right, hedge_window=60, z_window=30, threshold=2):
 
 
 RULES = {
+    "ema_cross": ema_cross, "volume_spike": volume_spike,
     "ma_cross": crossovers, "volume_breakout": volume_breakout, "mean_reversion": mean_reversion,
     "momentum": momentum, "vwap": vwap, "bollinger": bollinger, "rsi_divergence": rsi_divergence,
     "orderflow": orderflow, "open_interest": open_interest, "liquidations": liquidations,

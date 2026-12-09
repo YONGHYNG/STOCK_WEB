@@ -10,6 +10,8 @@ from backend.quant.research import research_frame
 from backend.quant.strategies import RULES, probability, regime_switch
 
 FORMULAS = {
+    "ema_cross": "EMA₁₀ > EMA₃₀ → LONG · EMA₁₀ < EMA₃₀ → SHORT",
+    "volume_spike": "RVOL ≥ 2이면 캔들 종가−시가 방향으로 진입",
     "momentum": "ROC₁₂ = Cₜ / Cₜ₋₁₂ − 1 · +0.30% 초과 LONG · −0.30% 미만 SHORT",
     "ma_cross": "SMA₁₀ > SMA₃₀ → LONG · SMA₁₀ < SMA₃₀ → SHORT",
     "volume_breakout": "직전 20봉 고가·저가 돌파와 RVOL ≥ 2",
@@ -59,7 +61,10 @@ def scan(db, now, *, timeframe="5m", strategy="momentum", settings=Settings(), m
         row = frame.iloc[-1]
         item.update(available_ms=int(row.available_ms), rvol=numeric(row.rvol20), rsi=numeric(row.rsi14),
                     zscore=numeric(row.price_z20), cvd=numeric(row.cvd_observed_utc), oi_change=numeric(row.oi_change),
-                    roc12=numeric(row.roc12))
+                    roc12=numeric(row.roc12), atr=numeric(row.atr14),
+                    atr_pct=numeric(row.atr14 / row.close) if row.close > 0 else None,
+                    vwap_gap=numeric(row.close / row.vwap_utc - 1) if row.vwap_utc > 0 else None,
+                    imbalance=numeric(row.order_book_imbalance))
         volatility = frame.log_return.rolling(20).std()
         baseline = volatility.shift().rolling(40, min_periods=30).median().iloc[-1]
         if pd.notna(baseline) and pd.notna(volatility.iloc[-1]):

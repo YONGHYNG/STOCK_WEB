@@ -2,251 +2,119 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bitget 퀀트 거래실</title>
-  <style>
-    :root { font: 15px system-ui, sans-serif; background: #f3f5f3; color: #16251f; --muted: #536561; --line: #dce4df; --ink: #092f24; --gain: #087954; --loss: #ad3a3a; }
-    * { box-sizing: border-box; }
-    body { margin: 0; }
-    header { background: var(--ink); color: #fff; }
-    main, .mast { width: min(1440px, calc(100% - 48px)); margin: auto; }
-    .mast { min-height: 96px; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; padding: 15px 0; }
-    h1 { margin: 0 0 5px; font-size: clamp(25px, 4vw, 38px); letter-spacing: -.05em; }
-    h2 { font-size: 20px; letter-spacing: -.035em; margin: 0; }
-    #status { color: #b7d0c5; font-size: 13px; }
-    #mode { color: #d5f6e5; border: 1px solid #628778; padding: 7px 12px; border-radius: 7px; }
-    main { padding: 22px 0 45px; }
-    .summary { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; margin-bottom: 16px; }
-    .metric, .panel { background: #fff; border: 1px solid var(--line); border-radius: 10px; }
-    .metric { padding: 17px; min-width: 0; }
-    .metric span { color: var(--muted); display: block; font-size: .87rem; }
-    .metric strong { display: block; font-size: clamp(20px,3vw,30px); letter-spacing: -.04em; margin-top: 5px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-    .panels { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 14px 0; align-items: stretch; }
-    .panel { min-width: 0; }
-    .pad { padding: 17px; }
-    .bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-    p { line-height: 1.5; }
-    .muted { color: var(--muted); }
-    #formula { background: #e9f4ed; border-left: 3px solid #338960; padding: 10px 12px; border-radius: 4px; font-weight: 650; overflow-wrap: anywhere; }
-    #counts { margin-bottom: 0; }
-    .scroll { overflow: auto; }
-    table { width: 100%; border-collapse: collapse; white-space: nowrap; font-variant-numeric: tabular-nums; }
-    th, td { text-align: right; padding: 11px 12px; border-bottom: 1px solid #edf0ee; }
-    th { background: #f6f8f7; color: var(--muted); font-weight: 600; font-size: .81rem; }
-    td:first-child, th:first-child, td:nth-child(2), th:nth-child(2), .left { text-align: left; }
-    .gain, .long { color: var(--gain); font-weight: 640; }
-    .loss, .short { color: var(--loss); font-weight: 640; }
-    .tag { border-radius: 5px; background: #eef3ef; padding: 4px 7px; }
-    input, select, button { background: #fff; color: inherit; border: 1px solid #b3c4bb; border-radius: 6px; padding: 8px 11px; font: inherit; }
-    button { cursor: pointer; }
-    button[disabled] { opacity: .55; cursor: default; }
-    #halt { border-color: #c8928f; color: #8e2929; }
-    #feedback { color: var(--loss); margin: 0; }
-    #chart { width: 100%; height: 145px; display: block; margin-top: 9px; }
-    #pagination { padding: 10px 14px; }
-    #positions, #journal { min-height: 92px; }
-    .hidden { display: none; }
-    @media (max-width: 800px) {
-      main, .mast { width: calc(100% - 28px); }
-      .summary { grid-template-columns: repeat(2,minmax(0,1fr)); }
-      .panels { grid-template-columns: 1fr; }
-    }
-  </style>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>QUANT TERMINAL</title>
+  <link rel="stylesheet" href="/terminal.css">
+  <script type="module" src="/terminal.js"></script>
 </head>
 <body>
-  <header><div class="mast"><div><h1>Bitget 퀀트 거래실</h1><div id="status" role="status">시장 데이터 확인 중</div></div><span id="mode">연구</span></div></header>
+  <header class="top">
+    <a class="brand" href="#dashboard"><span class="brand-mark" aria-hidden="true">▥</span> QUANT TERMINAL</a>
+    <div class="telemetry" aria-label="시스템 상태">
+      <span>BITGET <b id="api-state">대기</b></span><span>WEBSOCKET <b id="ws-state">미보고</b></span>
+      <span>분석 <b id="analysis-count">—</b></span><span>갱신 <b id="updated">—</b></span>
+      <span>수집 <b id="collect-state">대기</b></span><span>모의매매 <b id="paper-state">—</b></span>
+    </div>
+    <button type="button" data-view="settings" class="control">시스템 설정</button>
+  </header>
+  <nav id="navigation" aria-label="터미널 메뉴">
+    <button data-view="dashboard">대시보드</button><button data-view="scanner">시장 스캐너</button>
+    <button data-view="analysis">퀀트 분석</button><button data-view="strategy">전략 관리</button>
+    <button data-view="backtest">백테스팅</button><button data-view="paper">모의매매</button>
+    <button data-view="journal">매매일지</button><button data-view="data">데이터 관리</button>
+    <button data-view="settings">설정</button>
+  </nav>
   <main>
-    <section class="summary" aria-label="모의계좌 손익">
-      <div class="metric"><span>평가자산 · USDT</span><strong id="equity">—</strong></div>
-      <div class="metric"><span>누적 순손익 · USDT</span><strong id="net">—</strong></div>
-      <div class="metric"><span>실현 손익 · USDT</span><strong id="realized">—</strong></div>
-      <div class="metric"><span>보유 포지션 가격 손익 · USDT</span><strong id="unrealized">—</strong></div>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <section id="dashboard" class="view">
+      <div class="headline"><div><h1>시장 대시보드</h1><p id="overview">Bitget · USDT 무기한 선물</p></div><button data-view="scanner" class="control">시장 스캐너 열기</button></div>
+      <div id="kpis" class="kpis"></div>
+      <div class="dashboard-grid">
+        <article class="panel wide"><div class="panel-head"><h2>누적 모의투자 수익률</h2><span>실현 · UTC</span></div><canvas id="performance-chart" aria-label="누적 모의투자 수익률" role="img"></canvas></article>
+        <article class="panel"><div class="panel-head"><h2>시장 방향</h2><span>24시간 변동</span></div><div id="breadth" class="breadth"></div></article>
+        <article class="panel"><div class="panel-head"><h2>전략별 누적 수익률</h2><span>초기자본 대비</span></div><canvas id="strategy-chart" aria-label="전략별 누적 수익률" role="img"></canvas><p id="strategy-legend" class="inset muted"></p></article>
+        <article class="panel"><div class="panel-head"><h2>일별 실현 손익</h2><span>USDT · UTC</span></div><canvas id="day-chart" aria-label="일별 실현 손익" role="img"></canvas></article>
+        <article class="panel"><div class="panel-head"><h2>거래량 · 변동성 분포</h2><span><b class="blue">RVOL 배</b> / <b class="gold">ATR %</b></span></div><canvas id="distribution-chart" aria-label="거래량 및 변동성 분포" role="img"></canvas></article>
+      </div>
+      <div class="two">
+        <article class="panel"><div class="panel-head"><h2>실시간 매매 후보</h2><button data-view="scanner">전체 종목</button></div><div class="scroll"><table id="candidates"></table></div></article>
+        <article class="panel"><div class="panel-head"><h2>최근 청산</h2><button data-view="journal">매매일지</button></div><div class="scroll"><table id="recent"></table></div></article>
+      </div>
     </section>
-    <div class="panels">
-      <section class="panel pad">
-        <div class="bar"><h2>일별 누적 실현 손익</h2><button id="halt" class="hidden">비상 정지</button></div>
-        <canvas id="chart" role="img" aria-label="일별 누적 실현 손익, USDT"></canvas>
-        <p id="chart-note" class="muted">청산 기록이 없습니다.</p><p id="feedback" role="status"></p>
-      </section>
-      <section class="panel pad">
-        <h2>종목 선택 기준</h2>
-        <p id="strategy" class="muted">전략과 시간봉 확인 중</p>
-        <p id="formula">—</p>
-        <p id="filters" class="muted"></p>
-        <p id="counts" role="status"></p>
-      </section>
-    </div>
-    <section class="panel">
-      <div class="bar pad"><h2>종목 스캐너</h2><div>
-        <input id="search" type="search" placeholder="종목 검색" aria-label="종목 검색">
-        <select id="direction" aria-label="매매 방향"><option value="">전체 종목</option><option value="candidates">진입 후보</option><option>LONG</option><option>SHORT</option><option>WAIT</option></select>
-      </div></div>
-      <div class="scroll"><table id="scanner"></table></div>
-      <div class="bar" id="pagination"><span class="muted" id="range"></span><div><button id="prev">이전</button> <button id="next">다음</button></div></div>
+    <section id="scanner" class="view" hidden>
+      <div class="headline"><div><h1>시장 스캐너</h1><p id="scan-rules"></p></div><span id="scanner-count"></span></div>
+      <article class="panel">
+        <div class="toolbar">
+          <input id="search" aria-label="종목 검색" type="search" placeholder="종목 검색">
+          <select id="direction" aria-label="신호 방향"><option value="">전체 신호</option><option>LONG</option><option>SHORT</option><option>WAIT</option></select>
+          <label>최소 거래대금 <input id="min-turnover" type="number" min="0" placeholder="USDT"></label>
+          <label>최소 변동성 <input id="min-volatility" type="number" min="0" step="any" placeholder="ATR %"></label>
+          <label>최소 순기대수익 <input id="min-expectancy" type="number" step="any" placeholder="%"></label>
+          <details class="columns"><summary>컬럼 표시</summary><div id="column-options"></div></details>
+        </div>
+        <div class="scroll scanner-table"><table id="market-table"></table></div>
+        <div class="toolbar page"><span id="range"></span><button id="previous">이전</button><button id="next">다음</button></div>
+      </article>
     </section>
-    <div class="panels">
-      <section class="panel"><div class="pad"><h2>선택된 종목 · 보유 포지션</h2></div><div class="scroll"><table id="positions"></table></div></section>
-      <section class="panel"><div class="pad"><h2>최근 청산 · 실현 손익</h2></div><div class="scroll"><table id="journal"></table></div></section>
-    </div>
-    <section class="panel"><div class="pad"><h2>전략별 모의 성과</h2></div><div class="scroll"><table id="performance"></table></div></section>
+    <section id="analysis" class="view" hidden>
+      <div class="headline"><div><h1>종목 상세 · 퀀트 분석</h1><p id="symbol-meta">시장에서 종목을 선택하세요.</p></div>
+        <form id="instrument-form" class="toolbar"><label>종목 <input id="symbol" pattern="[A-Za-z0-9_\-]{1,32}" placeholder="종목 코드" required></label>
+          <select id="detail-frame" aria-label="차트 시간봉"><option>1m</option><option selected>5m</option><option>15m</option><option>1H</option></select><button type="submit">조회</button></form>
+      </div>
+      <div class="instrument-layout">
+        <article class="panel"><div class="panel-head"><h2 id="instrument-title">확정 캔들</h2><span>EMA 20 <b class="blue">━</b> · UTC VWAP <b class="gold">━</b></span></div>
+          <canvas id="candle-chart" role="img" aria-label="캔들, EMA 및 VWAP"></canvas><div id="chart-readout" class="chart-readout" aria-live="off"></div>
+          <div class="indicator-grid"><div><h3>거래량</h3><canvas id="volume-chart" role="img" aria-label="거래량"></canvas></div>
+          <div><h3>RSI 14</h3><canvas id="rsi-chart" role="img" aria-label="RSI"></canvas></div>
+          <div><h3>MACD</h3><canvas id="macd-chart" role="img" aria-label="MACD"></canvas></div>
+          <div><h3>CVD</h3><canvas id="cvd-chart" role="img" aria-label="CVD"></canvas></div>
+          <div><h3>미결제약정</h3><canvas id="oi-chart" role="img" aria-label="미결제약정"></canvas></div>
+          <div><h3>펀딩비</h3><canvas id="funding-chart" role="img" aria-label="펀딩비"></canvas></div></div>
+        </article>
+        <aside class="stack">
+          <article class="panel"><div class="panel-head"><h2>전략 신호</h2></div><dl id="instrument-signal" class="kv"></dl></article>
+          <article class="panel"><div class="panel-head"><h2>호가 잔량</h2><span id="book-updated">—</span></div><div class="scroll"><table id="orderbook"></table></div></article>
+          <article class="panel"><div class="panel-head"><h2>구간별 예측</h2><span>다음 봉 시가→종가</span></div><div class="scroll"><table id="predictions"></table></div></article>
+        </aside>
+      </div>
+      <article class="panel gap"><div class="panel-head"><h2>수학적·통계적 분석</h2><span>선택한 종목·시간봉</span></div><div class="scroll"><table id="models"></table></div></article>
+    </section>
+    <section id="strategy" class="view" hidden>
+      <div class="headline"><div><h1>전략 관리</h1><p>실시간 스캔과 모의매매에 적용할 전략을 선택합니다.</p></div></div>
+      <article class="panel"><form id="strategy-form" class="toolbar"><label>활성 전략 <select id="active-strategy"></select></label><label>시간봉 <select id="strategy-frame"></select></label><button class="primary">다음 스캔부터 적용</button><span id="strategy-result" role="status"></span></form><div class="scroll"><table id="strategy-table"></table></div></article>
+    </section>
+    <section id="backtest" class="view" hidden>
+      <div class="headline"><div><h1>백테스팅</h1><p>기존 연구 엔진으로 선택 조건을 평가합니다.</p></div></div>
+      <article class="panel"><form id="backtest-form" class="toolbar">
+        <label>종목 <input name="symbol" value="ALL" placeholder="ALL / BTCUSDT / 두 종목"></label>
+        <label>시작일 UTC <input name="start" type="date" required></label><label>종료일 UTC <input name="end" type="date" required></label>
+        <label>시간봉 <select name="frame" id="backtest-frame"></select></label><label>전략 <select name="strategy_name" id="backtest-strategy"></select></label>
+        <label>초기 투자금 <input name="capital" type="number" value="10000" min="1" step="any" required></label>
+        <label>레버리지 <input name="leverage" type="number" value="2" min="1" max="100" step="any" required></label>
+        <label><input type="checkbox" name="present_cohort"> 현재 종목 코호트</label><button id="run-backtest" class="primary">백테스트 실행</button>
+      </form><p id="backtest-status" class="inset" role="status"></p><div class="scroll"><table id="backtest-metrics"></table></div><div class="scroll"><table id="backtest-trades"></table></div></article>
+    </section>
+    <section id="paper" class="view" hidden>
+      <div class="headline"><div><h1>모의매매</h1><p id="paper-balance">—</p></div><button id="halt" class="danger" disabled>비상 정지</button></div>
+      <article class="panel"><div class="panel-head"><h2>보유 포지션</h2><span id="halt-result" role="status"></span></div><div class="scroll"><table id="positions"></table></div></article>
+    </section>
+    <section id="journal" class="view" hidden>
+      <div class="headline"><div><h1>매매일지</h1><p>최근 청산 기록 · UTC · USDT</p></div><input id="journal-search" type="search" aria-label="매매일지 종목 검색" placeholder="종목 검색"></div>
+      <article class="panel scroll"><table id="journal-table"></table></article>
+    </section>
+    <section id="data" class="view" hidden>
+      <div class="headline"><div><h1>데이터 관리</h1><p>연구 DB에 저장된 관측 범위와 최근 시각을 확인합니다.</p></div><button id="inventory-refresh">저장 현황 갱신</button></div>
+      <article class="panel scroll"><table id="inventory"></table></article>
+    </section>
+    <section id="settings" class="view" hidden>
+      <div class="headline"><div><h1>시스템 설정</h1><p>터미널 표시 설정과 현재 서버 설정입니다.</p></div></div>
+      <div class="two"><article class="panel"><div class="panel-head"><h2>화면 설정</h2></div><div class="toolbar">
+        <label>새로 고침 <select id="refresh-interval"><option value="5">5초</option><option value="15">15초</option><option value="30">30초</option></select></label>
+        <label>페이지당 종목 <select id="page-size"><option>20</option><option>40</option><option>80</option></select></label>
+        <button id="reset-columns">기본 컬럼 복원</button></div></article>
+      <article class="panel"><div class="panel-head"><h2>모의계좌 · 위험 기준</h2></div><dl id="server-settings" class="kv"></dl></article></div>
+    </section>
   </main>
-  <script>
-    const el = id => document.getElementById(id);
-    const format = new Intl.NumberFormat('ko-KR', {maximumSignificantDigits: 7});
-    const money = new Intl.NumberFormat('ko-KR', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-    const compact = new Intl.NumberFormat('ko-KR', {notation: 'compact', maximumFractionDigits: 1});
-    const show = v => v == null ? '—' : typeof v === 'number' ? format.format(v) : v;
-    const pct = v => v == null ? '—' : (v * 100).toFixed(2) + '%';
-    const utc = v => v == null ? '—' : new Date(v).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
-    const pnl = v => ({value: v == null ? '—' : (v > 0 ? '+' : '') + money.format(v), tone: v > 0 ? 'gain' : v < 0 ? 'loss' : ''});
-    const reasons = {
-      'entry conditions unmet': '진입 조건 미충족', 'missing or stale ticker': '최신 시세 없음',
-      'liquidity or spread filter': '유동성·스프레드 기준 미충족',
-      'missing or stale confirmed candle': '확정 봉 수집 대기',
-      'insufficient observations or out-of-sample validation': '관측 또는 검증 부족',
-      stop: '손절', take: '익절', emergency: '비상 정지', daily_loss: '일일 손실 한도',
-      timeout: '보유 시간 종료', signal: '전략 신호', liquidation: '모의 강제청산', unlisted: '거래 목록 제외'
-    };
-    const strategyNames = {momentum: 'ROC 모멘텀', ma_cross: '이동평균 교차', volume_breakout: '거래량 돌파',
-      mean_reversion: '평균 회귀', vwap: 'VWAP', bollinger: '볼린저밴드', rsi_divergence: 'RSI 다이버전스',
-      orderflow: '오더플로우', open_interest: '미결제약정', liquidations: '강제청산', probability: '로지스틱 확률',
-      regime_switch: 'HMM 시장 상태 전환'};
-    const paperReasons = {opened: '이번 스캔 진입', held: '보유 중', closed: '이번 스캔 청산', halted: '비상 정지',
-      daily_loss: '일일 손실 잠금', position_limit: '동시 포지션 한도', correlation_limit: '상관 위험 제한',
-      exposure_or_liquidity: '노출·거래량 제한', invalid_quote: '유효 호가 없음', spread_limit: '스프레드 한도',
-      already_used: '이미 처리된 신호', awaiting_quote: '새 호가 대기'};
-    let rows = [], held = {}, decisions = {}, daily = [], halted = false, page = 0;
-    const pageSize = 15;
-    function table(id, headers, rows, empty) {
-      const node = el(id);
-      node.replaceChildren();
-      const head = node.createTHead().insertRow();
-      for (const label of headers) {
-        const cell = document.createElement('th');
-        cell.scope = 'col';
-        cell.textContent = label;
-        head.append(cell);
-      }
-      const body = node.createTBody();
-      if (!rows.length) {
-        const cell = body.insertRow().insertCell();
-        cell.colSpan = headers.length;
-        cell.className = 'muted';
-        cell.textContent = empty;
-      }
-      for (const values of rows) {
-        const row = body.insertRow();
-        for (const item of values) {
-          const cell = row.insertCell(), value = typeof item === 'object' && item !== null ? item.value : item;
-          cell.textContent = show(value);
-          if (item?.tone) cell.className = item.tone;
-          if (value === 'LONG' || value === 'SHORT') cell.className = value.toLowerCase();
-        }
-      }
-    }
-    function renderScanner() {
-      const term = el('search').value.trim().toUpperCase(), side = el('direction').value;
-      const visible = rows.filter(r => r.symbol.includes(term) &&
-        (!side || (side === 'candidates' ? r.direction !== 'WAIT' : r.direction === side)));
-      page = Math.max(0, Math.min(page, Math.ceil(visible.length / pageSize) - 1));
-      const first = page * pageSize;
-      table('scanner', ['종목','방향','후보 순위','모의 상태','선택 근거','ROC 12','가격 Z','RVOL','24h 거래대금','스프레드 bps',
-        '상승 / 하락','순기대수익','현재가','24h 변동','RSI','CVD','OI 변동','펀딩','시장 상태','시세 갱신'],
-        visible.slice(first, first + pageSize).map(r => [r.symbol, r.direction, r.candidate_rank,
-          paperReasons[decisions[r.symbol]] || (held[r.symbol] ? '보유 중' : r.direction === 'WAIT' ? '대기' : '진입 후보'),
-          {value: r.decision_detail || reasons[r.reason] || '전략 진입 조건 충족', tone: 'left'},
-          pct(r.roc12), r.zscore, r.rvol, r.turnover == null ? null : compact.format(r.turnover) + ' USDT',
-          r.spread_bps, r.p_up == null ? null : pct(r.p_up) + ' / ' + pct(r.p_down), pct(r.expected_return),
-          r.price, pct(r.change_24h), r.rsi, r.cvd, pct(r.oi_change), pct(r.funding_rate),
-          r.regime === 'high_volatility' ? '고변동' : r.regime === 'low_volatility' ? '저변동' : null, utc(r.timestamp)]),
-        '표시할 종목이 없습니다.');
-      el('range').textContent = visible.length ? (first + 1) + '–' + Math.min(first + pageSize, visible.length) + ' / ' + visible.length : '0개';
-      el('prev').disabled = page === 0;
-      el('next').disabled = first + pageSize >= visible.length;
-    }
-    function drawChart() {
-      const canvas = el('chart'), width = canvas.clientWidth, height = canvas.clientHeight, scale = window.devicePixelRatio || 1;
-      canvas.width = width * scale;
-      canvas.height = height * scale;
-      const ctx = canvas.getContext('2d');
-      ctx.scale(scale, scale);
-      const values = [0];
-      for (const day of daily) values.push(values.at(-1) + day.pnl);
-      const min = Math.min(...values), max = Math.max(...values), span = max - min || 1;
-      const y = value => min === max ? height / 2 : 12 + (max - value) / span * (height - 24);
-      ctx.strokeStyle = '#d3ded6';
-      ctx.beginPath(); ctx.moveTo(5, y(0)); ctx.lineTo(width - 5, y(0)); ctx.stroke();
-      if (!daily.length) return;
-      ctx.strokeStyle = values.at(-1) < 0 ? '#ad3a3a' : '#087954';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      values.forEach((v, i) => ctx.lineTo(5 + i / (values.length - 1) * (width - 10), y(v)));
-      ctx.stroke();
-    }
-    function renderPaper(paper) {
-      halted = paper.halted;
-      held = paper.positions || {};
-      daily = paper.pnl?.day || [];
-      el('mode').textContent = !paper.enabled ? '시세 연구' : halted ? '모의 계좌 정지' : paper.daily_locked ? '일일 손실 잠금' : '모의투자';
-      el('halt').classList.toggle('hidden', !paper.enabled);
-      el('halt').textContent = halted ? '모의투자 재개' : '비상 정지';
-      el('equity').textContent = paper.equity == null ? '—' : money.format(paper.equity);
-      for (const [id, value] of [['net', paper.net_pnl], ['realized', paper.realized_pnl], ['unrealized', paper.unrealized_pnl]]) {
-        const data = pnl(value);
-        el(id).textContent = data.value;
-        el(id).className = data.tone;
-      }
-      el('chart-note').textContent = daily.length ? daily[0].period + ' ~ ' + daily.at(-1).period + ' · UTC · USDT' : '청산 기록이 없습니다.';
-      drawChart();
-      table('positions', ['종목','방향','전략','진입가','가격 손익'], Object.entries(held).map(([s,p]) =>
-        [s, p.side === 1 ? 'LONG' : 'SHORT', strategyNames[p.strategy] || p.strategy, p.price, pnl(p.unrealized)]), '보유 포지션이 없습니다.');
-      table('journal', ['종목','청산 사유','순손익','시각'], (paper.journal || []).slice(0, 8).map(t =>
-        [t.symbol, reasons[t.reason] || t.reason, pnl(t.pnl), utc(t.closed)]), '청산 기록이 없습니다.');
-      table('performance', ['전략','청산 건수','실현 손익','초기자본 대비'], (paper.pnl?.strategy || []).map(p =>
-        [strategyNames[p.period] || p.period, p.trades, pnl(p.pnl), pct(p.return_on_initial)]), '집계할 청산 기록이 없습니다.');
-    }
-    async function refresh() {
-      try {
-        const [scan, paper] = await Promise.all(['/scanner','/paper'].map(async path => {
-          const response = await fetch(path);
-          if (!response.ok) throw new Error(response.status);
-          return response.json();
-        }));
-        rows = scan.rows;
-        decisions = scan.decisions || {};
-        el('status').textContent = scan.status === 'ready' && rows.length ? '최근 스캔 ' + utc(scan.timestamp) : '초기 시장 데이터 수집 대기';
-        el('strategy').textContent = (strategyNames[scan.strategy] || scan.strategy) + ' · ' + scan.timeframe + ' 확정 봉';
-        el('formula').textContent = scan.formula;
-        el('filters').textContent = '24시간 거래대금 ≥ ' + format.format(scan.filters.minimum_turnover) +
-          ' USDT · 스프레드 ≤ ' + scan.filters.max_spread_bps + ' bps · 후보는 검증된 순기대수익, 거래대금 순';
-        const candidates = rows.filter(r => r.direction !== 'WAIT').length;
-        const observed = rows.filter(r => r.available_ms != null).length;
-        el('counts').textContent = '전체 ' + rows.length + ' · 분석 가능 ' + observed + ' · 진입 후보 ' + candidates;
-        renderPaper(paper);
-        renderScanner();
-      } catch {
-        el('status').textContent = '대시보드 데이터를 불러오지 못했습니다.';
-      }
-    }
-    for (const id of ['search','direction']) el(id).addEventListener('input', () => { page = 0; renderScanner(); });
-    el('prev').addEventListener('click', () => { page--; renderScanner(); });
-    el('next').addEventListener('click', () => { page++; renderScanner(); });
-    window.addEventListener('resize', drawChart);
-    el('halt').addEventListener('click', async () => {
-      el('halt').disabled = true;
-      try {
-        const response = await fetch('/paper/halt?enabled_stop=' + !halted,
-          {method: 'POST', headers: {'X-Quant-Action': 'paper-control'}});
-        el('feedback').textContent = response.ok ? '' : '상태 변경 실패';
-        await refresh();
-      } catch {
-        el('feedback').textContent = '상태 변경 실패';
-      } finally {
-        el('halt').disabled = false;
-      }
-    });
-    refresh();
-    setInterval(refresh, 15000);
-  </script>
 </body>
 </html>

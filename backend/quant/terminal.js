@@ -287,11 +287,26 @@ function renderDashboard() {
   ]);
   node('overview','Bitget · USDT 무기한 선물 · ' + label(names,scan.scanned_strategy || scan.strategy) + ' · ' + (scan.scanned_timeframe || scan.timeframe || '—'));
   renderPipeline();
-  const daily = paper.pnl?.day || [], rules = paper.pnl?.strategy || [];
+  const daily = paper.pnl?.day || [];
   let total = 0;
   const cumulative = daily.map(day => { total += day.pnl; return capital ? total/capital : null; });
   canvasPlot('performance-chart',[{values:[...(daily.length ? [0] : []),...cumulative],color:palette.blue}],
     {format:'pct',zero:true,labels:['',...daily.map(d => d.period.slice(5))]});
+  renderBreadth(rows);
+  const longs = candidates.filter(row => row.direction === 'LONG').length;
+  const shorts = candidates.filter(row => row.direction === 'SHORT').length;
+  node('candidate-count', 'LONG ' + longs + ' · SHORT ' + shorts +
+    (candidates.length > 8 ? ' · 상위 8개 표시' : ''));
+  table('candidates',['종목 상세','시간봉','방향','현재가','순기대수익','매매 판단 근거'],
+    candidates.slice(0,8).map(r => [r.symbol,frame,direction(r.direction),fmt(r.price),
+      signed(r.expected_return,pct),valueCell(r.decision_detail || label(names,r.strategy),'text')]),
+    {key:cells => cells[0], action:symbol => openInstrument(symbol, scan.scanned_timeframe || scan.timeframe),
+      empty:analyzed ? '진입 조건을 충족한 종목이 없습니다.' : '후보를 표시할 시장 분석 결과를 기다리고 있습니다.'});
+  table('recent',tradeHeaders,pnlRows((paper.journal || []).slice(0,8)),{action:openInstrument});
+}
+function renderPaperCharts() {
+  const daily = paper.pnl?.day || [], rules = paper.pnl?.strategy || [];
+  const summary = paper.summary || {}, capital = paper.settings?.capital;
   canvasPlot('day-chart',[{values:daily.map(d => d.pnl),kind:'bar'}],{zero:true,labels:daily.map(d => d.period.slice(5))});
   const colors = [palette.blue,palette.gold,palette.up,palette.down,'#adabff','#80ccd0'];
   const strategyDays = new Map((summary.strategy_daily || []).map(row => [row.day + '|' + row.strategy,row.pnl]));
@@ -304,6 +319,9 @@ function renderDashboard() {
   });
   canvasPlot('strategy-chart',ruleSeries,{zero:true,format:'pct',labels:['',...daily.map(d => d.period.slice(5))]});
   node('strategy-legend',rules.map(r => label(names,r.period) + ' ' + pct(r.return_on_initial)).join(' · ') || '청산 기록 없음');
+}
+function renderDistribution() {
+  const rows = scan.rows;
   const histogram = (key,bins) => {
     const values = rows.map(r => r[key]).filter(finite);
     return values.length ? bins.map((limit,i) => values.filter(v => (i===0 || v >= bins[i-1]) && v < limit).length) : [];
@@ -312,17 +330,6 @@ function renderDashboard() {
     {values:histogram('rvol',[.5,1,1.5,2,Infinity]),kind:'bar',group:true,shift:-.6,color:palette.blue},
     {values:histogram('atr_pct',[.005,.01,.015,.02,Infinity]),kind:'bar',group:true,shift:.6,color:palette.gold},
   ],{zero:true,labels:['<0.5','0.5–1','1–1.5','1.5–2','≥2']});
-  renderBreadth(rows);
-  const longs = candidates.filter(row => row.direction === 'LONG').length;
-  const shorts = candidates.filter(row => row.direction === 'SHORT').length;
-  node('candidate-count', 'LONG ' + longs + ' · SHORT ' + shorts +
-    (candidates.length > 8 ? ' · 상위 8개 표시' : ''));
-  table('candidates',['종목 상세','시간봉','방향','현재가','순기대수익','매매 판단 근거'],
-    candidates.slice(0,8).map(r => [r.symbol,frame,direction(r.direction),fmt(r.price),
-      signed(r.expected_return,pct),valueCell(r.decision_detail || label(names,r.strategy),'text')]),
-    {key:cells => cells[0], action:symbol => openInstrument(symbol, scan.scanned_timeframe || scan.timeframe),
-      empty:analyzed ? '진입 조건을 충족한 종목이 없습니다.' : '후보를 표시할 시장 분석 결과를 기다리고 있습니다.'});
-  table('recent',tradeHeaders,pnlRows((paper.journal || []).slice(0,8)),{action:openInstrument});
 }
 function renderPipeline() {
   const p = scan.pipeline || {}, ms = v => finite(v) ? fmt(v) + ' ms' : '—';
@@ -560,10 +567,10 @@ function renderSettings() {
 function renderCurrent() {
   renderHeader();
   if (view === 'dashboard') renderDashboard();
-  if (view === 'scanner') renderScanner();
+  if (view === 'scanner') { renderScanner(); renderDistribution(); }
   if (view === 'analysis') renderInstrument();
   if (view === 'strategy') renderStrategies();
-  if (view === 'paper') renderPaper();
+  if (view === 'paper') { renderPaper(); renderPaperCharts(); }
   if (view === 'journal') renderJournal();
   if (view === 'settings') renderSettings();
 }
@@ -674,7 +681,15 @@ el('backtest-frame').value = '5m';
 el('backtest-form').elements.end.value = new Date().toISOString().slice(0,10);
 el('backtest-form').elements.start.value = new Date(Date.now()-7*86400000).toISOString().slice(0,10);
 window.addEventListener('hashchange',route);
-window.addEventListener('resize',()=> { if (view === 'dashboard') renderDashboard(); if (view === 'analysis') drawInstrument(); });
+el('performance-details').addEventListener('toggle', event => {
+  if (event.currentTarget.open && view === 'dashboard') renderDashboard();
+});
+window.addEventListener('resize', () => {
+  if (view === 'dashboard') renderDashboard();
+  if (view === 'analysis') drawInstrument();
+  if (view === 'paper') renderPaperCharts();
+  if (view === 'scanner') renderDistribution();
+});
 renderColumnControls();
 route();
 setRefreshTimer();

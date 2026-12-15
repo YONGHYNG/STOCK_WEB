@@ -13,8 +13,15 @@
     <a class="brand" href="#dashboard"><span class="brand-mark" aria-hidden="true">▥</span> QUANT TERMINAL</a>
     <div class="telemetry" aria-label="시스템 상태">
       <span>BITGET <b id="api-state">대기</b></span><span>WEBSOCKET <b id="ws-state">미보고</b></span>
-      <span>분석 <b id="analysis-count">—</b></span><span>갱신 <b id="updated">—</b></span>
-      <span>수집 <b id="collect-state">대기</b></span><span>모의매매 <b id="paper-state">—</b></span>
+      <span>모의매매 <b id="paper-state">—</b></span>
+      <details class="telemetry-details">
+        <summary>수집 상세</summary>
+        <div>
+          <span>분석 <b id="analysis-count">—</b></span>
+          <span>갱신 <b id="updated">—</b></span>
+          <span>수집 <b id="collect-state">대기</b></span>
+        </div>
+      </details>
     </div>
   </header>
   <nav id="navigation" aria-label="터미널 메뉴">
@@ -27,7 +34,7 @@
   <main>
     <p id="notice" class="notice" role="status" hidden></p>
     <section id="dashboard" class="view">
-      <div class="headline"><div><h1>시장 대시보드</h1><p id="overview">Bitget · USDT 무기한 선물</p></div><button data-view="scanner" class="control">시장 스캐너 열기</button></div>
+      <div class="headline"><div><h1>시장 대시보드</h1><p id="overview">Bitget · USDT 무기한 선물</p></div></div>
       <div id="kpis" class="kpis"></div>
       <article class="panel candidate-panel">
         <div class="panel-head">
@@ -36,16 +43,21 @@
         </div>
         <div class="scroll"><table id="candidates"></table></div>
       </article>
-      <div class="dashboard-grid">
-        <article class="panel wide"><div class="panel-head"><h2>누적 모의투자 수익률</h2><span>실현 · UTC</span></div><canvas id="performance-chart" aria-label="누적 모의투자 수익률" role="img"></canvas></article>
-        <article class="panel"><div class="panel-head"><h2>시장 방향</h2><span>24시간 변동</span></div><div id="breadth" class="breadth"></div></article>
-        <article class="panel"><div class="panel-head"><h2>전략별 누적 수익률</h2><span>초기자본 대비</span></div><canvas id="strategy-chart" aria-label="전략별 누적 수익률" role="img"></canvas><p id="strategy-legend" class="inset muted"></p></article>
-        <article class="panel"><div class="panel-head"><h2>일별 실현 손익</h2><span>USDT · UTC</span></div><canvas id="day-chart" aria-label="일별 실현 손익" role="img"></canvas></article>
-        <article class="panel"><div class="panel-head"><h2>거래량 · 변동성 분포</h2><span><b class="blue">RVOL 배</b> / <b class="gold">ATR %</b></span></div><canvas id="distribution-chart" aria-label="거래량 및 변동성 분포" role="img"></canvas></article>
-      </div>
-      <div id="market-kpis" class="kpis market-kpis"></div>
-      <article class="panel pipeline-panel"><div class="panel-head"><h2>스캐너 처리 현황</h2><span>시장 → 유동성 → 전략 → 정밀 → 모의매매</span></div><div id="pipeline-metrics" class="pipeline-metrics"></div></article>
-      <article class="panel"><div class="panel-head"><h2>최근 청산</h2><button data-view="journal">매매일지</button></div><div class="scroll"><table id="recent"></table></div></article>
+      <details id="performance-details" class="panel dashboard-details">
+        <summary>누적 수익률 · 시장 방향</summary>
+        <div class="dashboard-grid">
+          <article class="panel wide"><div class="panel-head"><h2>누적 모의투자 수익률</h2><span>실현 · UTC</span></div><canvas id="performance-chart" aria-label="누적 모의투자 수익률" role="img"></canvas></article>
+          <article class="panel"><div class="panel-head"><h2>시장 방향</h2><span>24시간 변동</span></div><div id="breadth" class="breadth"></div></article>
+        </div>
+      </details>
+      <details class="panel dashboard-details">
+        <summary>시장 통계 · 스캐너 처리 · 최근 청산</summary>
+        <div class="dashboard-detail-content">
+          <div id="market-kpis" class="kpis market-kpis"></div>
+          <article class="panel pipeline-panel"><div class="panel-head"><h2>스캐너 처리 현황</h2><span>시장 → 유동성 → 전략 → 정밀 → 모의매매</span></div><div id="pipeline-metrics" class="pipeline-metrics"></div></article>
+          <article class="panel"><div class="panel-head"><h2>최근 청산</h2><button data-view="journal">매매일지</button></div><div class="scroll"><table id="recent"></table></div></article>
+        </div>
+      </details>
     </section>
     <section id="scanner" class="view" hidden>
       <div class="headline"><div><h1>시장 스캐너</h1><p id="scan-rules"></p></div><span id="scanner-count"></span></div>
@@ -61,6 +73,9 @@
         <div class="scroll scanner-table"><table id="market-table"></table></div>
         <div class="toolbar page"><span id="range"></span><button id="previous">이전</button><button id="next">다음</button></div>
       </article>
+      <div class="gap">
+        <article class="panel"><div class="panel-head"><h2>거래량 · 변동성 분포</h2><span><b class="blue">RVOL 배</b> / <b class="gold">ATR %</b></span></div><canvas id="distribution-chart" aria-label="거래량 및 변동성 분포" role="img"></canvas></article>
+      </div>
     </section>
     <section id="analysis" class="view" hidden>
       <div class="headline"><div><h1>종목 상세 · 퀀트 분석</h1><p id="symbol-meta">시장에서 종목을 선택하세요.</p></div>
@@ -103,6 +118,10 @@
     <section id="paper" class="view" hidden>
       <div class="headline"><div><h1>모의매매</h1><p id="paper-balance">—</p></div><button id="halt" class="danger" disabled>비상 정지</button></div>
       <article class="panel"><div class="panel-head"><h2>보유 포지션</h2><span id="halt-result" role="status"></span></div><div class="scroll"><table id="positions"></table></div></article>
+      <div class="two gap">
+        <article class="panel"><div class="panel-head"><h2>일별 실현 손익</h2><span>USDT · UTC</span></div><canvas id="day-chart" aria-label="일별 실현 손익" role="img"></canvas></article>
+        <article class="panel"><div class="panel-head"><h2>전략별 누적 수익률</h2><span>초기자본 대비</span></div><canvas id="strategy-chart" aria-label="전략별 누적 수익률" role="img"></canvas><p id="strategy-legend" class="inset muted"></p></article>
+      </div>
     </section>
     <section id="journal" class="view" hidden>
       <div class="headline"><div><h1>매매일지</h1><p>최근 청산 기록 · UTC · USDT</p></div><input id="journal-search" type="search" aria-label="매매일지 종목 검색" placeholder="종목 검색"></div>

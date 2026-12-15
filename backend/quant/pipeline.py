@@ -13,6 +13,7 @@ from threading import Lock
 import psutil
 import requests
 
+from backend.quant import aura
 from backend.quant.collector import FAILURES, sync_candles, sync_funding, utc_ms
 from backend.quant.funnel import Funnel, PipelineSettings, liquid, ticker_row
 from backend.quant.paper import cycle, positions_open
@@ -71,6 +72,9 @@ class MarketPipeline:
         self.process = psutil.Process()
         self.process.cpu_percent()
         self.measurements = {}
+        self.model_dir = path.parent / "quant_models"
+        self.train_requested = False
+        self.model_status = {"state": "idle", "message": "", "started_ms": None, "finished_ms": None}
 
     def write(self, operation, *args):
         with closing(sqlite3.connect(self.path,timeout=15)) as db:
@@ -83,7 +87,11 @@ class MarketPipeline:
         self.contracts = {s for s, in db.execute("SELECT symbol FROM contracts WHERE active=1")}
         self.market = self._stored_tickers(db)
         self.held = positions_open(db) if self.enabled else {}
-        coroutines = [self.scan_loop(),self.paper_loop()] if self.enabled else [self.scan_loop()]
+        try:
+            self.funnel.aura = aura.load_latest(db)
+        except Exception:
+            logging.exception("Stored AURA model could not be loaded")
+        coroutines = [self.scan_loop(),self.paper_loop(),self.model_loop()] if self.enabled else [self.scan_loop(),self.model_loop()]
         if self.auto_collect:
             coroutines.extend([self.market_loop(),self.candle_loop(),stream_shortlist(self)])
             if self.enabled:
@@ -239,6 +247,49 @@ class MarketPipeline:
                     except (*FAILURES,sqlite3.Error):
                         logging.warning("Funding refresh failed for %s",symbol)
                 await asyncio.sleep(300)
+
+    def _train(self, now):
+        def report(message):
+            self.model_status["message"] = message
+        with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            run = aura.train(db, now, progress=report)
+        with closing(sqlite3.connect(self.path, timeout=30)) as db:
+            return aura.save(db, run, self.model_dir)
+
+    def _record(self, run, forecasts, now):
+        with closing(sqlite3.connect(self.path, timeout=15)) as db:
+            if forecasts:
+                aura.record(db, run, forecasts)
+            aura.resolve(db, now)
+
+    async def model_loop(self):
+        """Retrain the AURA forecaster while aura_ml is active (or on request) and score its live forecasts."""
+        recorded = None
+        while True:
+            try:
+                frame, strategy, _ = self.logic()
+                run, now = self.funnel.aura, utc_ms()
+                stale = run is None or now - run.trained_ms >= aura.RETRAIN_HOURS * 3_600_000
+                # After a failure wait 30 minutes before the automatic retry; a manual request always runs.
+                retry = self.model_status["state"] != "failed" or now - (self.model_status["finished_ms"] or 0) > 1_800_000
+                if self.train_requested or (strategy == "aura_ml" and stale and retry):
+                    self.train_requested = False
+                    self.model_status.update(state="training", message="데이터 준비 중", started_ms=now)
+                    run = await asyncio.to_thread(self._train, now)
+                    self.funnel.aura = run
+                    self.funnel.evaluated = {}
+                    self.model_status.update(state="ready", finished_ms=utc_ms(),
+                                             message=f"모델 #{run.model_id} {run.forecaster.kind} · {run.report['seconds']}초")
+                run = self.funnel.aura
+                if run is not None and strategy == "aura_ml" and self.funnel.aura_key and self.funnel.aura_key != recorded:
+                    recorded = self.funnel.aura_key
+                    await asyncio.to_thread(self._record, run, dict(self.funnel.aura_forecasts), utc_ms())
+                elif run is not None:
+                    await asyncio.to_thread(self._record, run, {}, utc_ms())
+            except Exception as exc:
+                logging.exception("AURA model loop failed")
+                self.model_status.update(state="failed", finished_ms=utc_ms(), message=str(exc)[:200])
+            await asyncio.sleep(30)
 
     def _paper(self, db, now, candidates):
         decisions = cycle(db,candidates,now,missing_quote_fallback=not self.auto_collect)

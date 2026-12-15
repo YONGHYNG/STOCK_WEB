@@ -25,6 +25,7 @@ from backend.quant.storage import connect
 from backend.quant.strategies import STRATEGIES
 
 DEFAULT_STRATEGY = "trend_pullback"
+from backend.quant import aura
 from backend.quant.terminal_data import account_summary, instrument, inventory, journal_page
 
 
@@ -104,6 +105,34 @@ def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.execute("BEGIN")
             return journal_page(db, page, size, symbol, reason, outcome)
+
+    @app.get("/terminal/model")
+    def terminal_model():
+        run = runtime.funnel.aura
+        with closing(sqlite3.connect(db_path, timeout=15)) as db:
+            aura.ensure_schema(db)
+            live = aura.live_report(db, utc_ms() - 7 * 86_400_000)
+            recent = [dict(zip(("symbol", "decision_ms", "horizon_ms", "prediction", "realized", "score"), row)) for row in db.execute(
+                "SELECT symbol,decision_ms,horizon_ms,prediction,realized,score FROM quant_ml_predictions "
+                "ORDER BY decision_ms DESC, abs(prediction) DESC LIMIT 40")]
+            history = [dict(zip(("model_id", "trained_ms", "kind", "tradable"), row)) for row in db.execute(
+                "SELECT model_id,trained_ms,kind,tradable FROM quant_ml_models ORDER BY model_id DESC LIMIT 10")]
+        model = None if run is None else {
+            "model_id": run.model_id, "trained_ms": run.trained_ms, "timeframe": run.timeframe, "horizon": run.horizon,
+            "kind": run.forecaster.kind, "threshold": run.threshold, "cost": run.cost, "tradable": run.tradable,
+            "report": run.report}
+        return {"status": runtime.model_status, "model": model, "live": live, "recent": recent, "history": history,
+                "active": strategy == "aura_ml", "retrain_hours": aura.RETRAIN_HOURS,
+                "forecasts": len(runtime.funnel.aura_forecasts)}
+
+    @app.post("/terminal/model/train")
+    def terminal_model_train(request: Request):
+        if request.headers.get("X-Quant-Action") != "paper-control":
+            raise HTTPException(403, "Missing terminal control header")
+        if runtime.model_status["state"] == "training":
+            raise HTTPException(409, "이미 학습 중입니다.")
+        runtime.train_requested = True
+        return {"queued": True}
 
     @app.get("/terminal/instrument")
     def terminal_instrument(symbol: str = Query(pattern=r"^[A-Z0-9_\-]{1,32}$"), frame: str = "5m"):
@@ -219,7 +248,7 @@ def main():
     parser = argparse.ArgumentParser(description="Run the local research dashboard")
     parser.add_argument("--db", type=Path, default=DATA_DIR / "quant_market.db")
     parser.add_argument("--timeframe", choices=TIMEFRAMES, default="5m")
-    parser.add_argument("--strategy", choices=[s for s in STRATEGIES if s != "pair"],
+    parser.add_argument("--strategy", choices=[*[s for s in STRATEGIES if s != "pair"], "aura_ml"],
                         help=f"Pin the scan strategy (default: last choice on screen, else {DEFAULT_STRATEGY})")
     parser.add_argument("--interval", type=int)
     parser.add_argument("--port", type=int, default=8010)

@@ -53,7 +53,9 @@ const names = {momentum: 'Momentum', mean_reversion: 'Mean Reversion', volume_br
   ema_cross: 'EMA Cross', volume_spike: 'Volume Spike', orderflow: 'Order Flow', open_interest: 'Open Interest',
   pair: 'Statistical Arbitrage', ma_cross: 'SMA Cross', bollinger: 'Bollinger Bands', rsi_divergence: 'RSI Divergence',
   liquidations: 'Liquidations', probability: 'Logistic Probability', regime_switch: 'HMM Regime Switch',
-  trend_pullback: 'Trend Pullback'};
+  trend_pullback: 'Trend Pullback', aura_ml: 'AURA ML'};
+const modelKinds = {historical_median: '과거 중앙값', momentum_k: '모멘텀-K', momentum_extrapolation: '모멘텀 외삽',
+  gbm_regressor: 'GBM 회귀', gbm_classifier: 'GBM 분류 + 크기'};
 const reasons = {'entry conditions unmet': '진입 조건 미충족', 'missing or stale ticker': '최신 시세 없음',
   'liquidity shortlist limit': '1차 후보 한도 밖', 'strategy shortlist limit': '2차 후보 한도 밖',
   'precision shortlist limit': '정밀 후보 한도 밖', 'liquidity or spread filter': '유동성·스프레드 미달',
@@ -668,6 +670,52 @@ function goJournal(target) {
   loadJournal();
 }
 
+/* ── AI 예측 모델 ─────────────────────────────────── */
+let modelData = null;
+async function loadModel() {
+  try { modelData = await request('/terminal/model'); renderModel(); }
+  catch (error) { setText('model-candidates', ''); toast('모델 정보를 불러오지 못했습니다: ' + error.message, 'bad'); }
+}
+const sdm = e => e && finite(e.S) ? num(e.S, 1) : '—';
+function renderModel() {
+  const d = modelData; if (!d) return;
+  const m = d.model, st = d.status || {}, rep = m?.report || {};
+  const banner = el('model-status');
+  const statusText = st.state === 'training' ? '학습 중 — ' + (st.message || '') : st.state === 'failed' ? '최근 학습 실패: ' + st.message
+    : !m ? '아직 학습된 모델이 없습니다. "지금 다시 학습"을 누르거나 전략을 AURA ML로 바꾸면 자동으로 학습합니다.'
+    : !m.tradable ? '선택된 모델의 검증·테스트 매매 기대수익이 양수가 아니어서 신규 진입을 보류합니다. 예측과 채점은 계속 기록합니다.' : '';
+  banner.hidden = !statusText; banner.className = 'banner ' + (st.state === 'failed' || (m && !m.tradable) ? 'warn' : '');
+  if (statusText) setHTML(banner, '<span>' + esc(statusText) + '</span>');
+  el('model-train').disabled = st.state === 'training';
+  setText('model-activate', d.active ? 'AURA ML 매매 중' : '이 모델로 매매');
+  el('model-activate').disabled = d.active || !m;
+  const minutes = m ? m.horizon * ({'1m': 1, '5m': 5, '15m': 15, '1H': 60}[m.timeframe] || 5) : null;
+  kpis('model-kpis', m ? [
+    ['선택 모델', label(modelKinds, m.kind), '', '모델 #' + m.model_id],
+    ['예측 기간', minutes + '분', '', m.horizon + '봉 · ' + m.timeframe],
+    ['진입 기준', '|p| ≥ ' + pct(m.threshold, 2), '', '왕복 비용 ' + pct(m.cost, 2)],
+    ['매매 판정', m.tradable ? '진입 허용' : '진입 보류', m.tradable ? 'gain' : 'loss', '검증·테스트 기대수익 기준'],
+    ['학습 시각', when(m.trained_ms), '', d.retrain_hours + '시간마다 재학습'],
+    ['학습 데이터', (rep.symbols ?? '—') + '종목', '', num(rep.rows?.all, 0) + '행 · ' + (rep.seconds ?? '—') + '초'],
+  ] : [['모델', '없음', '', '학습 대기']]);
+  setText('model-period', rep.period ? when(rep.period.from) + ' ~ ' + when(rep.period.to) + ' · 테스트 ' + when(rep.period.test_from) + '부터' : '');
+  const rows = rep.candidates || [];
+  table('model-candidates', [{label: '모델'}, {label: '검증 S'}, {label: 'D'}, {label: 'M'}, {label: '테스트 S'}, {label: 'D'}, {label: 'M'},
+    {label: '테스트 매매'}, {label: '평균 순수익'}, {label: '승률'}, {label: ''}], rows.map(r => ({cells: [
+      {text: label(modelKinds, r.kind), cls: 'sym'}, {text: sdm(r.valid), cls: r.kind === rep.selected ? 'gain' : ''}, num(r.valid?.D, 1), num(r.valid?.M, 1),
+      sdm(r.test), num(r.test?.D, 1), num(r.test?.M, 1), r.test_trading ? r.test_trading.trades + '건' : '—',
+      {text: spct(r.test_trading?.mean, 3), cls: tone(r.test_trading?.mean)}, pct(r.test_trading?.win_rate, 1),
+      r.kind === rep.selected ? badge('선택', 'long') : '']})), {empty: '학습 결과가 없습니다.'});
+  const live = d.live || {}, lt = live.trading || {};
+  kpis('model-live', [['점수 S', sdm(live.all)], ['방향 D', num(live.all?.D, 1)], ['크기 M', num(live.all?.M, 1)],
+    ['채점 완료', (live.resolved ?? 0) + '건', '', '대기 ' + (live.pending ?? 0) + '건'],
+    ['진입 신호 평균 순수익', spct(lt.mean, 3), tone(lt.mean), (lt.signals ?? 0) + '건 · 승률 ' + pct(lt.win_rate, 1)]]);
+  table('model-recent', [{label: '종목'}, {label: '예측 시각'}, {label: '기간'}, {label: '예측 p'}, {label: '실제 y'}, {label: '점수'}],
+    (d.recent || []).map(r => ({symbol: r.symbol, cells: [symCell(r.symbol), when(r.decision_ms), duration(r.horizon_ms),
+      {text: spct(r.prediction), cls: tone(r.prediction)}, r.realized == null ? badge('채점 대기') : {text: spct(r.realized), cls: tone(r.realized)},
+      r.score == null ? '—' : {text: num(r.score * 100, 1), cls: r.score > 0 ? 'gain' : 'loss'}]})), {empty: '아직 기록된 예측이 없습니다.'});
+}
+
 /* ── 전략 · 백테스트 ───────────────────────────────── */
 function fillSelect(id, items) {
   const select = el(id), current = select.value;
@@ -777,10 +825,11 @@ function renderCurrent() {
   if (view === 'strategy') renderStrategies();
   if (view === 'paper') renderPaper();
   if (view === 'journal') loadJournal();
+  if (view === 'model') loadModel();
   if (view === 'data') renderPipeline();
   if (view === 'settings') renderSettings();
 }
-const viewNames = new Set(['dashboard', 'scanner', 'analysis', 'strategy', 'backtest', 'paper', 'journal', 'data', 'settings']);
+const viewNames = new Set(['dashboard', 'scanner', 'analysis', 'model', 'strategy', 'backtest', 'paper', 'journal', 'data', 'settings']);
 function route() {
   const [requested, arg] = location.hash.slice(1).split('/'), next = viewNames.has(requested) ? requested : 'dashboard';
   const symbol = next === 'analysis' && /^[A-Za-z0-9_-]{1,32}$/.test(arg || '') ? arg.toUpperCase() : '';
@@ -939,6 +988,17 @@ el('pipeline-settings').addEventListener('submit', async event => {
   } catch (error) { setText('pipeline-save', error.message); toast('실패: ' + error.message, 'bad'); }
 });
 el('backtest-form').addEventListener('submit', runBacktest);
+el('model-train').addEventListener('click', async () => {
+  try { await request('/terminal/model/train', {method: 'POST', headers: {'X-Quant-Action': 'paper-control'}}); toast('재학습을 시작합니다. 1~3분 걸립니다.', 'good'); setTimeout(loadModel, 1500); }
+  catch (error) { toast('실패: ' + error.message, 'bad'); }
+});
+el('model-activate').addEventListener('click', async () => {
+  try {
+    await request('/terminal/strategy?' + new URLSearchParams({name: 'aura_ml', frame: modelData?.model?.timeframe || '5m'}),
+      {method: 'POST', headers: {'X-Quant-Action': 'paper-control'}});
+    toast('AURA ML 전략을 적용했습니다. 다음 스캔부터 예측으로 매매합니다.', 'good'); loadModel();
+  } catch (error) { toast('실패: ' + error.message, 'bad'); }
+});
 el('inventory-refresh').addEventListener('click', loadInventory);
 el('refresh-interval').value = Number(prefs.refresh) || 5;
 el('page-size').value = Number(prefs.pageSize) || 20;
@@ -949,7 +1009,7 @@ el('time-zone').addEventListener('change', () => { prefs.tz = el('time-zone').va
 el('reset-columns').addEventListener('click', () => { delete prefs.hiddenColumns; savePrefs(); renderColumnControls(); toast('기본 컬럼으로 복원했습니다.'); });
 fillSelect('strategy-frame', frames.map(f => [f, f]));
 fillSelect('backtest-frame', frames.map(f => [f, f]));
-fillSelect('backtest-strategy', Object.entries(names));
+fillSelect('backtest-strategy', Object.entries(names).filter(([key]) => key !== 'aura_ml'));
 el('backtest-frame').value = '5m';
 el('backtest-form').elements.end.value = new Date().toISOString().slice(0, 10);
 el('backtest-form').elements.start.value = new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10);

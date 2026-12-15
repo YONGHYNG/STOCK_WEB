@@ -24,6 +24,8 @@ FORMULAS = {
     "liquidations": "한쪽 청산량이 반대쪽의 2배를 넘으면 청산 방향에 역행",
     "probability": "표본 외 검증 통과 후 확률 ≥ 55% 및 순기대수익 > 0",
     "regime_switch": "HMM 고변동 → ROC 모멘텀 · 저변동 → Z-Score 평균회귀",
+    "aura_ml": "AURA 방식 ML 예측 — 다음 H봉 VWAP 로그수익률 p를 예측해 |p| ≥ 진입 기준이면 sign(p) 방향 진입 · 모델은 점수 S = D·M/100으로 선택",
+    "aura_ml": "AURA 방식 ML 예측 — 다음 H봉 VWAP 로그수익률 p를 예측해 |p| ≥ 진입 기준이면 sign(p) 방향 진입 · 모델은 점수 S = D·M/100으로 선택",
     "trend_pullback": "EMA₂₀ > EMA₅₀ > EMA₂₀₀ 상승추세에서 Z ≤ −1 눌림 후 양봉 → LONG · 하락추세에서 Z ≥ +1 반등 후 음봉 → SHORT",
 }
 

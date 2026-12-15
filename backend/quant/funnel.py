@@ -3,12 +3,14 @@
 from dataclasses import dataclass
 from time import perf_counter
 
+import numpy as np
 import pandas as pd
 
 from backend.quant.features import append_confirmed, calculate_candle_window, incremental_state, market_observations, raw_candles
 from backend.quant.models import direction_study
 from backend.quant.public_api import DAY_MS, TIMEFRAMES
 from backend.quant.scanner import numeric
+from backend.quant import aura
 from backend.quant.strategies import RULES, regime_switch, warmup
 
 
@@ -82,6 +84,39 @@ class Funnel:
         self.series_appends = 0
         self.series_rebuilds = 0
         self.position_decisions = {}
+        self.aura = None            # aura.ModelRun used by the aura_ml strategy
+        self.aura_forecasts = {}    # symbol -> (prediction, decision_ms, base_vwap) for the newest confirmed bar
+        self.aura_key = None
+        self.aura_tried = set()
+
+    def refresh_aura(self, db, symbols, now, timeframe):
+        run = self.aura
+        if run is None or run.timeframe != timeframe:
+            self.aura_forecasts, self.aura_key = {}, None
+            return
+        key = (run.model_id, now // TIMEFRAMES[timeframe] * TIMEFRAMES[timeframe])
+        if key != self.aura_key:
+            self.aura_forecasts, self.aura_tried, self.aura_key = {}, set(), key
+        missing = sorted(set(symbols) - self.aura_tried)
+        if missing:
+            self.aura_tried.update(missing)
+            self.aura_forecasts.update(aura.forecast(db, run, missing, now))
+
+    def aura_signal(self, symbol):
+        run, item = self.aura, self.aura_forecasts.get(symbol)
+        if run is None or item is None:
+            return None
+        if not run.tradable:
+            return 0.0
+        return float(np.sign(item[0])) if abs(item[0]) >= run.threshold else 0.0
+
+    def aura_detail(self, symbol):
+        run, item = self.aura, self.aura_forecasts.get(symbol)
+        if run is None or item is None:
+            return None
+        minutes = run.horizon * TIMEFRAMES[run.timeframe] // 60_000
+        text = f"AURA 예측 {item[0]:+.2%} / {minutes}분 · 기준 ±{run.threshold:.2%}"
+        return text if run.tradable else text + " · 검증 미통과로 진입 보류"
 
     def technical(self, db, symbol, frame, now, bars):
         """Cached confirmed-candle window with at least `bars` candles after the indicator warm-up."""
@@ -161,11 +196,15 @@ class Funnel:
             elif strategy == "regime_switch":
                 signals, states = regime_switch(rule_frame)
                 signal, regime = numeric(signals.iloc[-1]), states.iloc[-1]
+            elif strategy == "aura_ml":
+                signal = None
             else:
                 signal = numeric(RULES[strategy](rule_frame).iloc[-1])
             entry = (stamp,detail.iloc[-1],predictions,signal,regime)
             self.deep[key] = entry
         _, last, predictions, signal, regime = entry
+        if strategy == "aura_ml":
+            signal = self.aura_signal(symbol)
         row.update(cvd=numeric(last.cvd_observed_utc),oi_change=numeric(last.oi_change),
                    imbalance=numeric(last.order_book_imbalance))
         if pd.notna(regime):
@@ -179,6 +218,10 @@ class Funnel:
             if signal:
                 expected = predictions.expected_long if signal>0 else predictions.expected_short
                 row["expected_return"] = numeric(expected-cost)
+        if strategy == "aura_ml" and symbol in self.aura_forecasts:
+            cost = self.aura.cost + (row["spread_bps"] or 0)/10_000
+            row["expected_return"] = numeric(abs(self.aura_forecasts[symbol][0]) - cost) if signal else None
+            row["decision_detail"] = self.aura_detail(symbol)
         if signal is None:
             row["reason"] = "insufficient observations or out-of-sample validation"
         elif signal:
@@ -208,6 +251,8 @@ class Funnel:
             stage2 = stage3 = True
         self.first = held_ranking([r["symbol"] for r in eligible],self.first,config.first_limit,now,config.dwell_seconds*1000)
         first_ms = (perf_counter()-started)*1000
+        if strategy == "aura_ml" and (stage2 or stage3):
+            self.refresh_aura(db, [*self.first, *held], now, timeframe)
         if stage2:
             started = perf_counter()
             shortlist = []
@@ -218,10 +263,11 @@ class Funnel:
                 if data is None or now-data.available_ms.iloc[-1]>=TIMEFRAMES[timeframe]*2:
                     continue
                 cache = self.evaluated.get((symbol,timeframe,strategy))
-                if cache is None or cache[0] is not data:
+                if cache is None or cache[0] is not data or (strategy == "aura_ml" and cache[1] != self.aura_signal(symbol)):
                     last = data.iloc[-1]
                     rule_frame = data.loc[data.timestamp>=last.available_ms-warmup(strategy)*TIMEFRAMES[timeframe]]
-                    signal = None if strategy in PRECISE_RULES else numeric(RULES[strategy](rule_frame).iloc[-1])
+                    signal = (None if strategy in PRECISE_RULES else self.aura_signal(symbol) if strategy == "aura_ml"
+                              else numeric(RULES[strategy](rule_frame).iloc[-1]))
                     volatility = rule_frame.log_return.rolling(20).std()
                     median = volatility.shift().rolling(40,min_periods=30).median().iloc[-1]
                     regime = None if not pd.notna(median) or not pd.notna(volatility.iloc[-1]) else (
@@ -230,6 +276,8 @@ class Funnel:
                         rsi=numeric(last.rsi14),zscore=numeric(last.price_z20),roc12=numeric(last.roc12),atr=numeric(last.atr14),
                         atr_pct=numeric(last.atr14/last.close) if last.close>0 else None,
                         vwap_gap=numeric(last.close/last.vwap_utc-1) if last.vwap_utc>0 else None,regime=regime)
+                    if strategy == "aura_ml":
+                        metrics["decision_detail"] = self.aura_detail(symbol)
                     cache = (data,signal,metrics)
                     self.evaluated[symbol,timeframe,strategy] = cache
                 _,signal,self.candidate_details[symbol] = cache

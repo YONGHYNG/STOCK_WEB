@@ -140,7 +140,9 @@ RULES = {
 }
 STRATEGIES = (*RULES, "pair", "probability", "regime_switch")
 # Confirmed candles each rule needs before its newest value is defined (EMA200 needs about 400 to settle).
-WARMUP = {"probability": 900, "regime_switch": 900, "trend_pullback": 400}
+WARMUP = {"probability": 900, "regime_switch": 900, "trend_pullback": 400, "aura_ml": 210}
+# Model-driven scan strategies: forecasts come from backend.quant.aura, not from a per-frame rule.
+MODEL_STRATEGIES = ("aura_ml",)
 
 
 def warmup(strategy):

@@ -19,6 +19,7 @@
       <p class="nav-group">리서치</p>
       <button data-view="scanner"><span class="nav-ico" aria-hidden="true">⌕</span>시장 스캐너<b id="nav-signals" class="nav-count" hidden></b></button>
       <button data-view="analysis"><span class="nav-ico" aria-hidden="true">◔</span>종목 분석</button>
+      <button data-view="model"><span class="nav-ico" aria-hidden="true">✦</span>AI 예측 모델</button>
       <button data-view="strategy"><span class="nav-ico" aria-hidden="true">⚑</span>전략 관리</button>
       <button data-view="backtest"><span class="nav-ico" aria-hidden="true">↺</span>백테스팅</button>
       <p class="nav-group">시스템</p>
@@ -150,6 +151,26 @@
           </aside>
         </div>
         <article class="panel gap"><div class="panel-head"><h2>통계 진단</h2><span class="muted">선택한 종목·시간봉의 최근 180봉</span></div><div class="scroll"><table id="models"></table></div></article>
+      </section>
+
+      <section id="model" class="view" hidden>
+        <div class="headline"><div><h1>AI 예측 모델</h1><p>AURA 논문(docs/V3.pdf) 방식 · 다음 H봉 VWAP 로그수익률을 예측하고 방향·크기 점수로 모델을 고릅니다.</p></div>
+          <div class="inline-form"><button id="model-train">지금 다시 학습</button><button id="model-activate" class="primary">이 모델로 매매</button></div></div>
+        <p id="model-status" class="banner" hidden></p>
+        <div id="model-kpis" class="kpis"></div>
+        <article class="panel"><div class="panel-head"><div><h2>후보 모델 비교</h2><p class="muted">시간순 분할: 학습 60% → 검증 20% → 테스트 20%. 검증 점수 S가 가장 높은 모델을 선택하고, 테스트는 선택에 쓰지 않습니다.</p></div><span id="model-period" class="muted"></span></div>
+          <div class="scroll"><table id="model-candidates"></table></div></article>
+        <div class="grid-two gap">
+          <article class="panel"><div class="panel-head"><h2>실시간 예측 점수</h2><span class="muted">최근 7일 · 채점 완료분</span></div><div id="model-live" class="kpis compact inset-kpis"></div></article>
+          <article class="panel"><div class="panel-head"><h2>점수 계산법</h2><span class="muted">논문 식 (2)·(3)</span></div>
+            <div class="inset formula-box">
+              <p><b>s(p, y) = 1[sign p = sign y] × 2·min(|p|, |y|) / (|p| + |y| + ε)</b></p>
+              <p class="muted">방향이 틀리면 0점, 방향이 맞으면 예측 크기가 실제 크기에 가까울수록 1점에 가까워집니다. 너무 작게 예측해도, 너무 크게 예측해도 감점됩니다.</p>
+              <p class="muted">S = D × M / 100 — D: 방향 적중률, M: 방향이 맞았을 때의 크기 일치도. |y| ≥ 0.5σ인 움직임만 채점합니다.</p>
+              <p class="muted">진입: |p| ≥ 진입 기준(왕복 비용의 배수, 검증 구간에서 선택)일 때 sign(p) 방향. 검증·테스트 매매 기대수익이 모두 양수일 때만 실제 진입합니다.</p>
+            </div></article>
+        </div>
+        <article class="panel gap"><div class="panel-head"><h2>최근 예측</h2><span class="muted">채점 대기 중인 예측은 H봉이 지나면 채점됩니다</span></div><div class="scroll"><table id="model-recent" class="clickable"></table></div></article>
       </section>
 
       <section id="strategy" class="view" hidden>

@@ -10,6 +10,7 @@
 - [투자 로직](invest/투자.md): BTCUSDT 진입·추가 진입·청산·리스크 원칙
 - [프로그램 및 로직 버전](프로그램_및_로직_버전.md): 시스템 구성, 실행 프로그램, 의존성 버전
 - `BTCUSDT_선물_자동매매_규칙_요약.docx`: 별도 배포용 요약 문서
+- `V3.pdf`: Guo et al., "Can Language Models Learn to Forecast Stock Prices"(AURA-4B, arXiv 2609.36914v3). QUANT TERMINAL의 AURA ML 전략이 사용하는 예측 점수(식 2·3)와 시간순 검증 방식의 출처
 
 ## 기준일
 

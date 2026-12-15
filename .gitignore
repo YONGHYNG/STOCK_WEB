@@ -12,6 +12,7 @@ frontend/vite.config.*.timestamp-*.mjs
 
 data/*.db
 data/*.db-*
+data/quant_models/
 data/*.csv
 data/credentials.json
 data/gmail_config.json

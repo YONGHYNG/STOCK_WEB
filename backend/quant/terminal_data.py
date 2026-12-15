@@ -170,6 +170,41 @@ def account_summary(db, account, now):
             "strategy_metrics": strategy_metrics}
 
 
+OUTCOMES = {"": "", "win": "pnl > 0", "loss": "pnl < 0"}
+
+
+def journal_page(db, page, size, symbol="", reason="", outcome=""):
+    """Closed paper trades newest first, filtered by symbol substring, exit reason and outcome (win/loss).
+
+    `counts` gives all/win/loss totals for the symbol and reason filter so tabs can show them."""
+    where, params = [], []
+    if symbol:
+        where.append("instr(symbol, ?) > 0")
+        params.append(symbol.upper())
+    if reason:
+        where.append("json_extract(trade,'$.reason') = ?")
+        params.append(reason)
+    base = " WHERE " + " AND ".join(where) if where else ""
+    every, winners, losers = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(pnl>0),0), COALESCE(SUM(pnl<0),0) FROM quant_paper_trades" + base, params).fetchone()
+    if OUTCOMES[outcome]:
+        where.append(OUTCOMES[outcome])
+    clause = " WHERE " + " AND ".join(where) if where else ""
+    total, wins, pnl, fees, returns, hold = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(pnl>0),0), COALESCE(SUM(pnl),0), COALESCE(SUM(json_extract(trade,'$.fees')),0), "
+        "AVG(pnl / NULLIF(json_extract(trade,'$.entry')*json_extract(trade,'$.qty'),0)), "
+        "AVG(closed_ms - json_extract(trade,'$.opened')) FROM quant_paper_trades" + clause, params).fetchone()
+    trades = [json.loads(row) for row, in db.execute(
+        "SELECT trade FROM quant_paper_trades" + clause + " ORDER BY closed_ms DESC, id DESC LIMIT ? OFFSET ?",
+        (*params, size, page * size))]
+    reasons = [r for r, in db.execute(
+        "SELECT DISTINCT json_extract(trade,'$.reason') FROM quant_paper_trades WHERE json_extract(trade,'$.reason') IS NOT NULL ORDER BY 1")]
+    return {"page": page, "size": size, "total": total, "trades": trades, "reasons": reasons, "outcome": outcome,
+            "counts": {"all": every, "win": winners, "loss": losers},
+            "summary": {"trades": total, "win_rate": wins / total if total else None, "pnl": pnl, "fees": fees,
+                        "average_return": returns, "average_hold_ms": hold}}
+
+
 def inventory(db):
     kinds = ("candles", "tickers", "fills", "books", "funding", "liquidations", "open_interest_history")
     return [{"name": table, "count": count, "latest": latest} for table in kinds

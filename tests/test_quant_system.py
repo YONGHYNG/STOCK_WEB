@@ -63,6 +63,17 @@ class PortfolioTests(unittest.TestCase):
         _, reversed_ = run({"A": bars()}, {"A": pd.Series([1, -1, float("nan")])}, Settings(**free))
         self.assertEqual(reversed_[0]["reason"], "signal")
 
+    def test_zero_daily_loss_disables_lock(self):
+        account = Portfolio(10_000)
+        account.begin(0)
+        account.cash = 5_000
+        self.assertFalse(account.check_daily_limit(Settings(max_daily_loss=0)))
+        self.assertTrue(account.check_daily_limit(Settings(max_daily_loss=.03)))
+        account.daily_locked = True
+        self.assertFalse(account.check_daily_limit(Settings()))
+        with self.assertRaises(ValueError):
+            Settings(max_daily_loss=-.01)
+
     def test_cooldown_blocks_reentry_after_close(self):
         cfg = Settings(cooldown_minutes=30)
         account = Portfolio(cfg.capital)
@@ -170,6 +181,11 @@ class SystemTests(unittest.TestCase):
                 self.assertTrue(client.get(base + "/terminal.js", timeout=3).ok)
                 self.assertEqual(client.get(base + "/terminal/instrument?symbol=ETHUSDT&frame=1m", timeout=3).json()["predictions"], [])
                 self.assertTrue(client.get(base + "/terminal/data", timeout=3).json()["tables"])
+                page = client.get(base + "/paper/journal?page=0&size=10", timeout=3).json()
+                self.assertEqual((page["total"], page["trades"], page["size"]), (0, [], 10))
+                self.assertEqual(client.get(base + "/paper/journal?size=500", timeout=3).status_code, 422)
+                self.assertEqual(client.get(base + "/paper/journal?outcome=win", timeout=3).json()["counts"], {"all": 0, "win": 0, "loss": 0})
+                self.assertEqual(client.get(base + "/paper/journal?outcome=bad", timeout=3).status_code, 422)
                 self.assertEqual(client.post(base + "/paper/halt", timeout=3).status_code, 403)
                 stopped = client.post(base + "/paper/halt", headers={"X-Quant-Action": "paper-control"}, timeout=3)
                 self.assertTrue(stopped.json()["halted"])

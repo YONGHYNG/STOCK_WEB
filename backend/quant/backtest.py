@@ -16,7 +16,7 @@ class Settings:
     allocation: float = 0.10
     max_exposure: float = 0.80
     max_positions: int = 5
-    max_daily_loss: float = 0.03
+    max_daily_loss: float = 0  # 0 disables the UTC daily loss lock
     stop: float = 0.02
     take: float = 0.04
     hold_minutes: int = 240
@@ -40,9 +40,11 @@ class Settings:
         if self.capital <= 0 or not 1 <= self.leverage <= 100 or self.max_positions < 1 or self.hold_minutes < 1:
             raise ValueError("Invalid capital, leverage, position limit or holding time")
         positive = (self.allocation, self.max_exposure, self.stop, self.take, self.participation,
-                    self.max_daily_loss, self.max_correlation)
+                    self.max_correlation)
         if any(not 0 < value <= 1 for value in positive):
             raise ValueError("Allocation, exposure, stops and limits must be in (0, 1]")
+        if not 0 <= self.max_daily_loss <= 1:
+            raise ValueError("Daily loss limit must be in [0, 1]; 0 disables it")
         if self.order_type not in {"market", "limit"} or not 0 <= self.limit_offset < 1:
             raise ValueError("Invalid order type or limit offset")
         if not 0 <= self.maintenance_margin < 1 / self.leverage:
@@ -99,6 +101,9 @@ class Portfolio:
             self.closed_at = {s: t for s, t in self.closed_at.items() if stamp - t < DAY_MS}
 
     def check_daily_limit(self, cfg):
+        if not cfg.max_daily_loss:
+            self.daily_locked = False
+            return False
         if self.equity() <= self.day_equity * (1 - cfg.max_daily_loss):
             self.daily_locked = True
         return self.daily_locked

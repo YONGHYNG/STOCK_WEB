@@ -60,7 +60,7 @@ const reasons = {'entry conditions unmet': '진입 조건 미충족', 'missing o
   'missing or stale confirmed candle': '확정 봉 수집 대기', 'held monitoring': '보유 감시',
   'insufficient observations or out-of-sample validation': '데이터·검증 부족'};
 const exits = {stop: '손절', take: '익절', emergency: '비상 정지', daily_loss: '일일 한도', timeout: '시간 만료',
-  signal: '반대 신호', liquidation: '강제청산', unlisted: '거래 목록 제외', end: '평가 종료', pair_exit: '쌍 청산'};
+  signal: '신호 청산', liquidation: '강제청산', unlisted: '거래 목록 제외', end: '평가 종료', pair_exit: '쌍 청산'};
 const decisionText = {opened: ['진입', 'long'], held: ['보유 중', 'info'], closed: ['청산', ''],
   daily_loss: ['일일 한도 차단', 'warn'], position_limit: ['포지션 한도', 'warn'], correlation_limit: ['상관관계 한도', 'warn'],
   exposure_or_liquidity: ['노출·유동성 한도', 'warn'], halted: ['정지 중', 'short'], awaiting_quote: ['시세 대기', ''],
@@ -332,14 +332,17 @@ function renderDashboard() {
 
   // 일일 손실 한도 게이지
   const change = todayChange(), limit = cfg.max_daily_loss;
-  if (paper.enabled && finite(change) && finite(limit)) {
+  if (paper.enabled && finite(change) && !limit) {
+    setHTML('limit-gauge', '<div class="gauge-row"><span>오늘 손익 <b class="' + tone(change) + '">' + susd(change) + '</b> (' + spct(change / paper.day_equity) +
+      ')</span><span>한도 <b>없음</b></span></div><div class="gauge-row"><span>일일 손실 한도를 사용하지 않아 손실이 나도 매매를 계속합니다.</span></div>');
+  } else if (paper.enabled && finite(change) && finite(limit)) {
     const used = Math.max(0, -change / paper.day_equity) / limit;
     const cls = used >= 1 ? 'bad' : used >= .6 ? 'warn' : '';
     setHTML('limit-gauge', '<div class="gauge-row"><span>오늘 손익 <b class="' + tone(change) + '">' + susd(change) + '</b></span><span>한도 <b>−' +
       usd(paper.day_equity * limit) + '</b></span></div><div class="gauge-track"><span class="' + cls + '" style="width:' + Math.min(100, used * 100).toFixed(1) +
       '%"></span></div><div class="gauge-row"><span>사용 ' + pct(Math.min(used, 9.99), 0) + '</span><span>초기화까지 ' + duration(nextReset() - Date.now()) + '</span></div>');
   } else setHTML('limit-gauge', '<div class="gauge-row"><span>계좌 정보 없음</span></div>');
-  setText('limit-caption', when(nextReset(), {date: false}) + ' ' + zoneName() + ' 초기화');
+  setText('limit-caption', limit ? when(nextReset(), {date: false}) + ' ' + zoneName() + ' 초기화' : '사용 안 함');
 
   // 청산 사유
   const groups = s.by_reason || [];
@@ -593,7 +596,7 @@ function renderPaper() {
       usd(p.qty * mark), duration(Date.now() - p.opened), when(p.opened)]};
   }), {empty: '보유 포지션이 없습니다.'});
   kv('paper-settings', [['초기 자본', usd(cfg.capital) + ' USDT'], ['레버리지', num(cfg.leverage, 1) + '×'], ['포지션당 비중', pct(cfg.allocation, 0)],
-    ['최대 포지션', cfg.max_positions], ['노출 상한', pct(cfg.max_exposure, 0)], ['일일 손실 한도', pct(cfg.max_daily_loss, 1)],
+    ['최대 포지션', cfg.max_positions], ['노출 상한', pct(cfg.max_exposure, 0)], ['일일 손실 한도', cfg.max_daily_loss ? pct(cfg.max_daily_loss, 1) : '없음'],
     ['손절', pct(cfg.stop, 1)], ['익절', pct(cfg.take, 1)], ['최대 보유', cfg.hold_minutes + '분'],
     ['신호 청산', cfg.exit_on_neutral ? '중립·반대 신호' : '반대 신호만'],
     ['재진입 대기', cfg.cooldown_minutes ? cfg.cooldown_minutes + '분' : '없음'],
@@ -618,24 +621,51 @@ function renderPaperCharts() {
     '<span class="' + tone(r.return_on_initial) + '">' + spct(r.return_on_initial) + '</span> · ' + r.trades + '건').join(' &nbsp; ') || '청산 기록 없음');
 }
 
-/* ── 매매일지 ──────────────────────────────────────── */
+/* ── 매매일지 (서버 페이지 조회, 10건씩) ───────────── */
+const JOURNAL_SIZE = 10;
+let journalPage = 0, journal = null, journalRequest, journalOutcome = '';
+async function loadJournal() {
+  const params = new URLSearchParams({page: journalPage, size: JOURNAL_SIZE,
+    symbol: el('journal-search').value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''), reason: el('journal-reason').value, outcome: journalOutcome});
+  journalRequest?.abort();
+  const controller = new AbortController();
+  journalRequest = controller;
+  try {
+    const next = await request('/paper/journal?' + params, {signal: controller.signal});
+    if (journalRequest !== controller) return;
+    const pages = Math.max(1, Math.ceil(next.total / JOURNAL_SIZE));
+    if (journalPage >= pages && next.total) { journalPage = pages - 1; return loadJournal(); }
+    journal = next; renderJournal();
+  } catch (error) {
+    if (!controller.signal.aborted) table('journal-table', [{label: '매매일지'}], [], {empty: '불러오지 못했습니다: ' + error.message});
+  }
+}
 function renderJournal() {
-  const term = el('journal-search').value.trim().toUpperCase(), reason = el('journal-reason').value;
-  const all = paper.journal || [];
-  const select = el('journal-reason'), options = [...new Set(all.map(t => t.reason))];
-  const wanted = '<option value="">모든 사유</option>' + options.map(r => '<option value="' + esc(r) + '">' + esc(label(exits, r)) + '</option>').join('');
-  if (select.dataset.sig !== wanted) { select.dataset.sig = wanted; select.innerHTML = wanted; select.value = options.includes(reason) ? reason : ''; }
-  const trades = all.filter(t => t.symbol.includes(term) && (!reason || t.reason === reason));
-  const pnl = trades.reduce((s, t) => s + t.pnl, 0), wins = trades.filter(t => t.pnl > 0).length;
-  const returns = trades.map(tradeReturn).filter(finite);
-  kpis('journal-kpis', [['거래', trades.length + '건'], ['승률', trades.length ? pct(wins / trades.length, 1) : '—'],
-    ['순손익', susd(pnl), tone(pnl)], ['평균 수익률', returns.length ? spct(returns.reduce((a, b) => a + b, 0) / returns.length) : '—'],
-    ['수수료', usd(trades.reduce((s, t) => s + (t.fees || 0), 0))], ['평균 보유', trades.length ? duration(trades.reduce((s, t) => s + t.closed - t.opened, 0) / trades.length) : '—']]);
+  if (!journal) { table('journal-table', [{label: '매매일지'}], [], {empty: '불러오는 중…'}); return; }
+  const select = el('journal-reason'), reason = select.value;
+  const wanted = '<option value="">모든 사유</option>' + journal.reasons.map(r => '<option value="' + esc(r) + '">' + esc(label(exits, r)) + '</option>').join('');
+  if (select.dataset.sig !== wanted) { select.dataset.sig = wanted; select.innerHTML = wanted; select.value = journal.reasons.includes(reason) ? reason : ''; }
+  const sum = journal.summary || {}, total = journal.total, pages = Math.max(1, Math.ceil(total / JOURNAL_SIZE));
+  const counts = journal.counts || {};
+  setText('tab-all', counts.all ?? '—'); setText('tab-win', counts.win ?? '—'); setText('tab-loss', counts.loss ?? '—');
+  for (const tab of document.querySelectorAll('[data-outcome]')) tab.setAttribute('aria-selected', String(tab.dataset.outcome === journalOutcome));
+  kpis('journal-kpis', [['거래', total + '건'], ['승률', pct(sum.win_rate, 1)], ['순손익', susd(sum.pnl), tone(sum.pnl)],
+    ['평균 수익률', spct(sum.average_return), tone(sum.average_return)], ['수수료', usd(sum.fees)], ['평균 보유', duration(sum.average_hold_ms)]]);
   table('journal-table', [{label: '종목'}, {label: '방향'}, {label: '전략'}, {label: '진입가'}, {label: '청산가'}, {label: '수익률'}, {label: '순손익'},
     {label: '수수료'}, {label: '보유'}, {label: '사유'}, {label: '청산 시각'}],
-  trades.map(t => ({symbol: t.symbol, cells: [symCell(t.symbol), sideBadge(t.side), label(names, t.strategy), price(t.entry), price(t.exit),
+  journal.trades.map(t => ({symbol: t.symbol, cells: [symCell(t.symbol), sideBadge(t.side), label(names, t.strategy), price(t.entry), price(t.exit),
     {text: spct(tradeReturn(t)), cls: tone(t.pnl)}, {text: susd(t.pnl), cls: tone(t.pnl)}, usd(t.fees), duration(t.closed - t.opened),
-    label(exits, t.reason), when(t.closed, {seconds: true})]})), {empty: '조건에 맞는 청산 기록이 없습니다.'});
+    label(exits, t.reason), when(t.closed, {seconds: true})]})), {empty: journalOutcome === 'win' ? '수익으로 끝난 거래가 없습니다.' : journalOutcome === 'loss' ? '손실로 끝난 거래가 없습니다.' : '조건에 맞는 청산 기록이 없습니다.'});
+  const first = journal.page * JOURNAL_SIZE;
+  setText('journal-range', total ? (first + 1) + '–' + Math.min(first + JOURNAL_SIZE, total) + ' / ' + total + '건' : '0건');
+  setText('journal-page', (journal.page + 1) + ' / ' + pages + ' 페이지');
+  el('journal-first').disabled = el('journal-prev').disabled = journal.page <= 0;
+  el('journal-next').disabled = el('journal-last').disabled = journal.page >= pages - 1;
+}
+function goJournal(target) {
+  const pages = Math.max(1, Math.ceil((journal?.total || 0) / JOURNAL_SIZE));
+  journalPage = Math.max(0, Math.min(pages - 1, target));
+  loadJournal();
 }
 
 /* ── 전략 · 백테스트 ───────────────────────────────── */
@@ -732,7 +762,7 @@ function renderPipeline() {
 function renderSettings() {
   const cfg = paper.settings || {};
   kv('server-settings', [['모의계좌', paper.enabled ? '활성' : '비활성'], ['초기 자본', usd(cfg.capital) + ' USDT'], ['레버리지', num(cfg.leverage, 1) + '×'],
-    ['최대 포지션', cfg.max_positions], ['노출 상한', pct(cfg.max_exposure, 0)], ['일일 손실 한도', pct(cfg.max_daily_loss, 1)],
+    ['최대 포지션', cfg.max_positions], ['노출 상한', pct(cfg.max_exposure, 0)], ['일일 손실 한도', cfg.max_daily_loss ? pct(cfg.max_daily_loss, 1) : '없음'],
     ['최소 24H 거래대금', '$' + compact(scan.filters?.minimum_turnover)], ['최대 스프레드', num(scan.filters?.max_spread_bps, 0) + 'bp']]);
   const form = el('pipeline-settings'), active = scan.pipeline?.settings;
   if (active && !form.dataset.edited) for (const [name, value] of Object.entries(active)) if (form.elements[name]) form.elements[name].value = value;
@@ -746,7 +776,7 @@ function renderCurrent() {
   if (view === 'analysis') renderInstrument();
   if (view === 'strategy') renderStrategies();
   if (view === 'paper') renderPaper();
-  if (view === 'journal') renderJournal();
+  if (view === 'journal') loadJournal();
   if (view === 'data') renderPipeline();
   if (view === 'settings') renderSettings();
 }
@@ -858,8 +888,18 @@ el('column-options').addEventListener('change', event => {
 for (const id of ['search', 'direction', 'min-turnover', 'min-volatility', 'min-expectancy']) el(id).addEventListener('input', () => { page = 0; renderScanner(); });
 el('previous').addEventListener('click', () => { page--; renderScanner(); });
 el('next').addEventListener('click', () => { page++; renderScanner(); });
-el('journal-search').addEventListener('input', renderJournal);
-el('journal-reason').addEventListener('change', renderJournal);
+let journalTyping;
+el('journal-search').addEventListener('input', () => { clearTimeout(journalTyping); journalTyping = setTimeout(() => { journalPage = 0; loadJournal(); }, 250); });
+el('journal-reason').addEventListener('change', () => { journalPage = 0; loadJournal(); });
+for (const tab of document.querySelectorAll('[data-outcome]')) tab.addEventListener('click', () => {
+  journalOutcome = tab.dataset.outcome; journalPage = 0;
+  for (const other of document.querySelectorAll('[data-outcome]')) other.setAttribute('aria-selected', String(other === tab));
+  loadJournal();
+});
+el('journal-first').addEventListener('click', () => goJournal(0));
+el('journal-prev').addEventListener('click', () => goJournal(journalPage - 1));
+el('journal-next').addEventListener('click', () => goJournal(journalPage + 1));
+el('journal-last').addEventListener('click', () => goJournal(Infinity));
 el('instrument-form').addEventListener('submit', event => { event.preventDefault(); openInstrument(el('symbol').value.trim().toUpperCase()); });
 hoverable('candle-chart', index => { if (chartHover !== index) { chartHover = index; drawInstrument(); } });
 hoverable('performance-chart', (index, event) => {

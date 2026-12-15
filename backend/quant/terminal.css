@@ -231,6 +231,17 @@ h1:focus { outline: none; }
 .inner-details { border-top: 1px solid var(--line); }
 .inner-details > summary { cursor: pointer; padding: 10px 16px; color: var(--muted); font-size: 13px; }
 
+/* tabs */
+.tabs { display: flex; gap: 4px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.tabs button { position: relative; display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border: 0; border-radius: 0;
+  background: transparent; color: var(--muted); font-size: 14px; }
+.tabs button:hover:not(:disabled) { color: var(--text); border: 0; }
+.tabs button b { padding: 0 8px; border-radius: 10px; background: var(--surface-3); color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tabs button b.gain { background: var(--gain-soft); }
+.tabs button b.loss { background: var(--loss-soft); }
+.tabs button[aria-selected="true"] { color: var(--text); }
+.tabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--accent); }
+
 /* charts */
 .chart-wrap { position: relative; }
 canvas { display: block; width: 100%; height: 140px; }

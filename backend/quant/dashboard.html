@@ -200,14 +200,24 @@
       </section>
 
       <section id="journal" class="view" hidden>
-        <div class="headline"><div><h1>매매일지</h1><p>최근 청산 100건 · USDT</p></div>
+        <div class="headline"><div><h1>매매일지</h1><p>전체 청산 기록 · 최신순 · 10건씩 · USDT</p></div>
           <div class="inline-form">
             <input id="journal-search" type="search" aria-label="매매일지 종목 검색" placeholder="종목 검색">
             <select id="journal-reason" aria-label="청산 사유"><option value="">모든 사유</option></select>
           </div>
         </div>
+        <div class="tabs" role="tablist" aria-label="손익 구분">
+          <button type="button" role="tab" data-outcome="" aria-selected="true">전체 <b id="tab-all">—</b></button>
+          <button type="button" role="tab" data-outcome="win" aria-selected="false">수익 <b id="tab-win" class="gain">—</b></button>
+          <button type="button" role="tab" data-outcome="loss" aria-selected="false">손실 <b id="tab-loss" class="loss">—</b></button>
+        </div>
         <div id="journal-kpis" class="kpis compact"></div>
-        <article class="panel scroll gap"><table id="journal-table" class="clickable"></table></article>
+        <article class="panel gap"><div class="scroll"><table id="journal-table" class="clickable"></table></div>
+          <div class="toolbar page"><span id="journal-range"></span>
+            <button id="journal-first" aria-label="첫 페이지">«</button><button id="journal-prev">이전</button>
+            <span id="journal-page" class="muted"></span>
+            <button id="journal-next">다음</button><button id="journal-last" aria-label="마지막 페이지">»</button></div>
+        </article>
       </section>
 
       <section id="data" class="view" hidden>

@@ -25,7 +25,7 @@ from backend.quant.storage import connect
 from backend.quant.strategies import STRATEGIES
 
 DEFAULT_STRATEGY = "trend_pullback"
-from backend.quant.terminal_data import account_summary, instrument, inventory
+from backend.quant.terminal_data import account_summary, instrument, inventory, journal_page
 
 
 def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None, paper_settings=None, auto_collect=False,
@@ -93,6 +93,17 @@ def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None
             db.execute("BEGIN")
             account = report(db)
             return {"enabled": True, **account, "summary": account_summary(db, account, utc_ms())}
+
+    @app.get("/paper/journal")
+    def paper_journal(page: int = Query(0, ge=0), size: int = Query(10, ge=1, le=100),
+                      symbol: str = Query("", pattern=r"^[A-Za-z0-9_\-]{0,32}$"), reason: str = Query("", max_length=32),
+                      outcome: str = Query("", pattern=r"^(|win|loss)$")):
+        if not enabled:
+            return {"page": page, "size": size, "total": 0, "trades": [], "reasons": [], "outcome": outcome,
+                    "counts": {"all": 0, "win": 0, "loss": 0}, "summary": {"trades": 0}}
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("BEGIN")
+            return journal_page(db, page, size, symbol, reason, outcome)
 
     @app.get("/terminal/instrument")
     def terminal_instrument(symbol: str = Query(pattern=r"^[A-Z0-9_\-]{1,32}$"), frame: str = "5m"):

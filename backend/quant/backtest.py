@@ -66,6 +66,7 @@ class Position:
     opened: int
     strategy: str
     funding: float = 0
+    hold_minutes: int = 0  # 0 uses Settings.hold_minutes
 
 
 @dataclass
@@ -123,7 +124,7 @@ class Portfolio:
         })
 
     def enter(self, symbol, side, price, liquidity, stamp, cfg, strategy, *, maker=False, spread_bps=0,
-              correlation=None):
+              correlation=None, hold_minutes=0):
         equity = self.equity()
         if self.halted:
             return "halted"
@@ -150,7 +151,7 @@ class Portfolio:
             return "invalid_quote"
         fee = notional * (cfg.maker_fee if maker else cfg.taker_fee)
         self.cash -= fee
-        self.positions[symbol] = Position(side, notional / fill, fill, fee, stamp, strategy)
+        self.positions[symbol] = Position(side, notional / fill, fill, fee, stamp, strategy, hold_minutes=int(hold_minutes or 0))
         return "opened"
 
 
@@ -218,7 +219,7 @@ def run(frames, signals, cfg=Settings(), *, funding=(), eligible=None, strategy=
                 gap = risk_exit(p, bar.open, bar.open, bar.open, cfg)
                 if gap:
                     account.close(symbol, gap[0], stamp, gap[1], cfg, spread)
-                elif daily_locked or not listed or stamp - p.opened >= cfg.hold_minutes * 60_000 or exit_signal(action, p, cfg):
+                elif daily_locked or not listed or stamp - p.opened >= (p.hold_minutes or cfg.hold_minutes) * 60_000 or exit_signal(action, p, cfg):
                     reason = ("daily_loss" if daily_locked else "unlisted" if not listed else
                               "signal" if exit_signal(action, p, cfg) else "timeout")
                     account.close(symbol, bar.open, stamp, reason, cfg, spread)

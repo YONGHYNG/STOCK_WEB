@@ -122,7 +122,8 @@ def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None
             "kind": run.forecaster.kind, "threshold": run.threshold, "cost": run.cost, "tradable": run.tradable,
             "report": run.report}
         return {"status": runtime.model_status, "model": model, "live": live, "recent": recent, "history": history,
-                "active": strategy == "aura_ml", "retrain_hours": aura.RETRAIN_HOURS,
+                "active": strategy == "aura_ml", "retrain_hours": aura.RETRAIN_HOURS, "require_edge": aura.REQUIRE_EDGE,
+                "horizons": list(aura.HORIZONS),
                 "forecasts": len(runtime.funnel.aura_forecasts)}
 
     @app.post("/terminal/model/train")
@@ -210,7 +211,7 @@ def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None
         return runtime.metrics()
 
     @app.post("/paper/reset")
-    def paper_reset(request: Request):
+    def paper_reset(request: Request, capital: float | None = Query(None, gt=0, le=1e9)):
         nonlocal cfg
         if not enabled:
             raise HTTPException(409, "Paper mode disabled")
@@ -220,7 +221,10 @@ def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None
             raise HTTPException(409, "보유 포지션이 있습니다. 비상 정지로 먼저 정리하세요.")
         try:
             with closing(sqlite3.connect(db_path, timeout=15)) as db:
-                account_id, cfg = reset(db, utc_ms(), paper_settings or None)
+                settings = dict(paper_settings or {})
+                if capital is not None:
+                    settings["capital"] = capital
+                account_id, cfg = reset(db, utc_ms(), settings or None)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         runtime.held = {}

@@ -161,7 +161,7 @@ def cycle(db, candidates, now, *, stop=None, missing_quote_fallback=True):
                     cfg.exit_on_neutral and not side and row["reason"] == "entry conditions unmet"))
                 reason = (exit_at[1] if exit_at else "emergency" if account.halted else "unlisted"
                           if row["reason"] == "unlisted" else "daily_loss" if daily_locked else "timeout"
-                          if ts - p.opened >= cfg.hold_minutes * 60_000 else "signal" if exit_signal else None)
+                          if ts - p.opened >= (p.hold_minutes or cfg.hold_minutes) * 60_000 else "signal" if exit_signal else None)
                 if reason:
                     account.close(s, quote, ts, reason, cfg, spread)
                     decisions[s] = "closed"
@@ -172,7 +172,8 @@ def cycle(db, candidates, now, *, stop=None, missing_quote_fallback=True):
                     and row["available_ms"] > used.get(s, 0) and spread <= cfg.max_spread_bps):
                 notional_cap = (row["turnover"] or 0) / 288
                 decisions[s] = account.enter(s, side, quote, notional_cap, ts, cfg, row["strategy"],
-                                             spread_bps=spread, correlation=correlation)
+                                             spread_bps=spread, correlation=correlation,
+                                             hold_minutes=row.get("hold_minutes") or 0)
                 if s in account.positions:
                     used[s] = row["available_ms"]
             elif side:

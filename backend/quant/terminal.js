@@ -683,7 +683,8 @@ function renderModel() {
   const banner = el('model-status');
   const statusText = st.state === 'training' ? '학습 중 — ' + (st.message || '') : st.state === 'failed' ? '최근 학습 실패: ' + st.message
     : !m ? '아직 학습된 모델이 없습니다. "지금 다시 학습"을 누르거나 전략을 AURA ML로 바꾸면 자동으로 학습합니다.'
-    : !m.tradable ? '선택된 모델의 검증·테스트 매매 기대수익이 양수가 아니어서 신규 진입을 보류합니다. 예측과 채점은 계속 기록합니다.' : '';
+    : !m.tradable ? (d.require_edge ? '선택된 모델의 검증·테스트 매매 기대수익이 양수가 아니어서 신규 진입을 보류합니다. 예측과 채점은 계속 기록합니다.'
+      : '선택된 모델의 검증·테스트 매매 기대수익이 아직 음수입니다. 모의매매는 설정에 따라 예측대로 계속 진입하며, 점수판 결과로 계속 재학습합니다.') : '';
   banner.hidden = !statusText; banner.className = 'banner ' + (st.state === 'failed' || (m && !m.tradable) ? 'warn' : '');
   if (statusText) setHTML(banner, '<span>' + esc(statusText) + '</span>');
   el('model-train').disabled = st.state === 'training';
@@ -692,20 +693,24 @@ function renderModel() {
   const minutes = m ? m.horizon * ({'1m': 1, '5m': 5, '15m': 15, '1H': 60}[m.timeframe] || 5) : null;
   kpis('model-kpis', m ? [
     ['선택 모델', label(modelKinds, m.kind), '', '모델 #' + m.model_id],
-    ['예측 기간', minutes + '분', '', m.horizon + '봉 · ' + m.timeframe],
+    ['예측·보유 기간', minutes + '분', '', m.horizon + '봉 · 후보 ' + (d.horizons || []).map(h => h * 5 + '분').join('/')],
     ['진입 기준', '|p| ≥ ' + pct(m.threshold, 2), '', '왕복 비용 ' + pct(m.cost, 2)],
-    ['매매 판정', m.tradable ? '진입 허용' : '진입 보류', m.tradable ? 'gain' : 'loss', '검증·테스트 기대수익 기준'],
+    ['매매 판정', m.tradable ? '기대수익 양수' : d.require_edge ? '진입 보류' : '진입 중 (기대수익 음수)', m.tradable ? 'gain' : 'loss', '검증·테스트 매매 기준'],
     ['학습 시각', when(m.trained_ms), '', d.retrain_hours + '시간마다 재학습'],
     ['학습 데이터', (rep.symbols ?? '—') + '종목', '', num(rep.rows?.all, 0) + '행 · ' + (rep.seconds ?? '—') + '초'],
   ] : [['모델', '없음', '', '학습 대기']]);
   setText('model-period', rep.period ? when(rep.period.from) + ' ~ ' + when(rep.period.to) + ' · 테스트 ' + when(rep.period.test_from) + '부터' : '');
   const rows = rep.candidates || [];
-  table('model-candidates', [{label: '모델'}, {label: '검증 S'}, {label: 'D'}, {label: 'M'}, {label: '테스트 S'}, {label: 'D'}, {label: 'M'},
-    {label: '테스트 매매'}, {label: '평균 순수익'}, {label: '승률'}, {label: ''}], rows.map(r => ({cells: [
-      {text: label(modelKinds, r.kind), cls: 'sym'}, {text: sdm(r.valid), cls: r.kind === rep.selected ? 'gain' : ''}, num(r.valid?.D, 1), num(r.valid?.M, 1),
+  const chosen = r => r.kind === rep.selected && (r.horizon ?? m?.horizon) === (rep.selected_horizon ?? m?.horizon);
+  const sorted = [...rows].sort((a, b) => (b.selection_score ?? b.valid?.S ?? 0) - (a.selection_score ?? a.valid?.S ?? 0));
+  table('model-candidates', [{label: '모델'}, {label: '기간'}, {label: '선택 점수'}, {label: '검증 S'}, {label: 'D'}, {label: 'M'}, {label: '실시간 S'},
+    {label: '테스트 S'}, {label: 'D'}, {label: 'M'}, {label: '테스트 매매'}, {label: '평균 순수익'}, {label: '승률'}, {label: ''}], sorted.map(r => ({cells: [
+      {text: label(modelKinds, r.kind), cls: 'sym'}, r.horizon ? r.horizon * 5 + '분' : '—',
+      {text: num(r.selection_score ?? r.valid?.S, 1), cls: chosen(r) ? 'gain' : ''}, sdm(r.valid), num(r.valid?.D, 1), num(r.valid?.M, 1),
+      r.live && r.live.n ? sdm(r.live) + ' (' + r.live.n + ')' : '—',
       sdm(r.test), num(r.test?.D, 1), num(r.test?.M, 1), r.test_trading ? r.test_trading.trades + '건' : '—',
       {text: spct(r.test_trading?.mean, 3), cls: tone(r.test_trading?.mean)}, pct(r.test_trading?.win_rate, 1),
-      r.kind === rep.selected ? badge('선택', 'long') : '']})), {empty: '학습 결과가 없습니다.'});
+      chosen(r) ? badge('선택', 'long') : '']})), {empty: '학습 결과가 없습니다.'});
   const live = d.live || {}, lt = live.trading || {};
   kpis('model-live', [['점수 S', sdm(live.all)], ['방향 D', num(live.all?.D, 1)], ['크기 M', num(live.all?.M, 1)],
     ['채점 완료', (live.resolved ?? 0) + '건', '', '대기 ' + (live.pending ?? 0) + '건'],
@@ -896,7 +901,9 @@ el('reset-no').addEventListener('click', () => armReset(false));
 el('reset-yes').addEventListener('click', async () => {
   el('reset-yes').disabled = true;
   try {
-    const result = await request('/paper/reset', {method: 'POST', headers: {'X-Quant-Action': 'paper-control'}});
+    const capitalValue = Number(el('reset-capital').value);
+    const query = finite(capitalValue) && capitalValue > 0 ? '?capital=' + capitalValue : '';
+    const result = await request('/paper/reset' + query, {method: 'POST', headers: {'X-Quant-Action': 'paper-control'}});
     toast('이전 계좌를 #' + result.archived_account + '로 보관하고 새 모의계좌를 시작했습니다.', 'good');
     armReset(false);
     await refresh();

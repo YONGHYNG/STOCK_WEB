@@ -212,15 +212,15 @@ def fit_candidates(train, horizon, seed=0):
     _, L, c = max(trials)
     out.append(Forecaster("momentum_extrapolation", horizon, {"lookback": L, "scale": c}))
     X = train[FEATURES]
-    reg = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=200,
-                                        l2_regularization=1.0, random_state=seed)
+    reg = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.08, max_leaf_nodes=31, min_samples_leaf=200,
+                                        l2_regularization=1.0, early_stopping=True, n_iter_no_change=15, random_state=seed)
     reg.fit(X, y)
     out.append(Forecaster("gbm_regressor", horizon, {"scale": best_scale(reg.predict(X), y)}, reg))
-    cls = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=200,
-                                         l2_regularization=1.0, random_state=seed)
+    cls = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.08, max_leaf_nodes=31, min_samples_leaf=200,
+                                         l2_regularization=1.0, early_stopping=True, n_iter_no_change=15, random_state=seed)
     cls.fit(X, (y > 0).astype(int))
-    mag = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=200,
-                                        random_state=seed)
+    mag = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.08, max_leaf_nodes=31, min_samples_leaf=200,
+                                        early_stopping=True, n_iter_no_change=15, random_state=seed)
     mag.fit(X, np.abs(y))
     raw = np.sign(cls.predict_proba(X)[:, 1] - 0.5) * np.maximum(mag.predict(X), 0)
     out.append(Forecaster("gbm_classifier", horizon, {"scale": best_scale(raw, y)}, cls, mag))
@@ -254,10 +254,18 @@ CREATE TABLE IF NOT EXISTS quant_ml_predictions (
 CREATE INDEX IF NOT EXISTS quant_ml_predictions_open ON quant_ml_predictions(resolved_ms, decision_ms);
 """
 DEFAULT_COST = 2 * (0.0006 + 0.0005) + 0.0005  # taker fee + slippage both ways and a typical spread
-HORIZON = 48
+HORIZONS = (6, 12, 24)        # short-term trading: 30 min, 1 h, 2 h on 5m bars; the score picks one
+HORIZON = 12
 TRAIN_DAYS = 14
-RETRAIN_HOURS = 6
+RETRAIN_HOURS = 3
 MIN_TRADES = 50
+THRESHOLDS = (1, 1.5, 2, 3)   # entry |p| as multiples of the round-trip cost, chosen on validation
+LIVE_DAYS = 3                 # scoreboard window blended into model selection
+LIVE_MIN = 200                # resolved live forecasts needed before the scoreboard counts
+LIVE_WEIGHT = 0.5
+# Paper trading follows the forecast even when validation/test trading expectancy is not positive (user choice,
+# 2026-12-15). Set True to trade only models that clear the expectancy check.
+REQUIRE_EDGE = False
 
 
 @dataclass
@@ -277,42 +285,78 @@ def ensure_schema(db):
     db.executescript(SCHEMA)
 
 
-def train(db, now, *, timeframe="5m", horizon=HORIZON, days=TRAIN_DAYS, cost=DEFAULT_COST, seed=0, progress=None):
-    """Fit every candidate on the oldest 60%, select by validation S (paper objective), pick the trade threshold on
-    validation, report untouched test metrics, then refit the selected forecaster on all labelled rows."""
+def liquid_symbols(panel, minimum_turnover):
+    """Symbols whose last 24 hours of quote volume reach the paper account's liquidity floor (always keeps BTC)."""
+    keep = {s for s, f in panel.items() if f.quote_volume.iloc[-288:].sum() >= minimum_turnover}
+    return {s: f for s, f in panel.items() if s in keep or s == MARKET}
+
+
+def live_scores(db, since):
+    """Live S per (kind, horizon) from the scoreboard: resolved predictions of earlier models."""
+    ensure_schema(db)
+    rows = db.execute("SELECT m.kind,m.horizon,p.prediction,p.realized FROM quant_ml_predictions p "
+                      "JOIN quant_ml_models m USING(model_id) WHERE p.realized IS NOT NULL AND p.decision_ms>=?",
+                      (since,)).fetchall()
+    groups = {}
+    for kind, horizon, p, y in rows:
+        groups.setdefault((kind, horizon), ([], []))
+        groups[kind, horizon][0].append(p)
+        groups[kind, horizon][1].append(y)
+    return {key: evaluate(p, y) for key, (p, y) in groups.items()}
+
+
+def train(db, now, *, timeframe="5m", horizons=HORIZONS, days=TRAIN_DAYS, cost=DEFAULT_COST, seed=0,
+          minimum_turnover=1_000_000, progress=None):
+    """For every horizon: fit candidates on the oldest 60%, score them on validation (paper eq. 2–3) and blend in the
+    live scoreboard S of the same model kind and horizon when it has enough resolved forecasts. The best (kind, horizon)
+    wins; its trade threshold comes from validation, test stays untouched, then it is refit on all labelled rows."""
     step = TIMEFRAMES[timeframe]
     began = time.monotonic()
     panel = load_panel(db, timeframe, now - days * 86_400_000 - LOOKBACK * step, now // step * step)
-    data = build(panel, horizon).dropna(subset=["y", "r96"])
-    if data.timestamp.nunique() < 20 * horizon:
+    panel = liquid_symbols(panel, minimum_turnover)
+    live = live_scores(db, now - LIVE_DAYS * 86_400_000) if db.execute(
+        "SELECT name FROM sqlite_master WHERE name='quant_ml_predictions'").fetchone() else {}
+    rows, datasets = [], {}
+    for horizon in horizons:
+        data = build(panel, horizon).dropna(subset=["y", "r96"])
+        if data.timestamp.nunique() < 20 * horizon:
+            continue
+        datasets[horizon] = data
+        train_set, valid, test = chronological_split(data, horizon, step)
+        if progress:
+            progress(f"{len(panel)}종목 · {horizon}봉 예측 학습 {len(train_set):,}행")
+        sigma_v, sigma_t = float(np.std(valid.y)), float(np.std(test.y))
+        for c in fit_candidates(train_set, horizon, seed):
+            pv, pt = c.predict(valid), c.predict(test)
+            options = [(k, trading(pv, valid.y, cost, cost * k)) for k in THRESHOLDS]
+            options = [o for o in options if o[1]["trades"] >= MIN_TRADES]
+            k, val_trade = max(options, key=lambda o: o[1]["total"]) if options else (None, None)
+            validation = evaluate(pv, valid.y, sigma_v)
+            observed = live.get((c.kind, horizon))
+            blended = validation["S"] or 0
+            if observed and observed["n"] >= LIVE_MIN and observed["S"] is not None:
+                blended = (1 - LIVE_WEIGHT) * blended + LIVE_WEIGHT * observed["S"]
+            rows.append({"kind": c.kind, "horizon": horizon, "params": dict(c.params), "valid": validation,
+                         "test": evaluate(pt, test.y, sigma_t), "live": observed, "selection_score": blended,
+                         "threshold_multiple": k, "valid_trading": val_trade,
+                         "test_trading": trading(pt, test.y, cost, cost * k) if k else None,
+                         "rows": {"train": len(train_set), "valid": len(valid), "test": len(test)},
+                         "period": {"from": int(data.timestamp.min()), "to": int(data.timestamp.max()),
+                                    "valid_from": int(valid.timestamp.min()), "test_from": int(test.timestamp.min())}})
+    if not rows:
         raise ValueError("Not enough labelled history to train")
-    train_set, valid, test = chronological_split(data, horizon, step)
-    if progress:
-        progress(f"{len(panel)}종목 · 학습 {len(train_set):,}행")
-    sigma_v, sigma_t = float(np.std(valid.y)), float(np.std(test.y))
-    candidates, rows = fit_candidates(train_set, horizon, seed), []
-    for c in candidates:
-        pv, pt = c.predict(valid), c.predict(test)
-        options = [(k, trading(pv, valid.y, cost, cost * k)) for k in (1, 1.5, 2, 3)]
-        options = [o for o in options if o[1]["trades"] >= MIN_TRADES]
-        k, val_trade = max(options, key=lambda o: o[1]["total"]) if options else (None, None)
-        rows.append({"kind": c.kind, "params": {key: v for key, v in c.params.items()},
-                     "valid": evaluate(pv, valid.y, sigma_v), "test": evaluate(pt, test.y, sigma_t),
-                     "threshold_multiple": k, "valid_trading": val_trade,
-                     "test_trading": trading(pt, test.y, cost, cost * k) if k else None})
-    chosen = max(range(len(rows)), key=lambda i: rows[i]["valid"]["S"] or -1)
-    choice = rows[chosen]
+    choice = max(rows, key=lambda r: (r["selection_score"], r["horizon"] == min(horizons)))
     test_trade = choice["test_trading"]
     tradable = bool(choice["threshold_multiple"] and test_trade and test_trade["trades"] >= MIN_TRADES // 2
                     and (test_trade["mean"] or 0) > 0 and (choice["valid_trading"]["mean"] or 0) > 0)
-    final = next(c for c in fit_candidates(data, horizon, seed) if c.kind == choice["kind"])
-    report = {"candidates": rows, "selected": choice["kind"], "rows": {"train": len(train_set), "valid": len(valid),
-              "test": len(test), "all": len(data)}, "symbols": len(panel),
-              "period": {"from": int(data.timestamp.min()), "to": int(data.timestamp.max()),
-                         "valid_from": int(valid.timestamp.min()), "test_from": int(test.timestamp.min())},
-              "seconds": round(time.monotonic() - began, 1), "final_params": final.params}
-    threshold = cost * (choice["threshold_multiple"] or 3)
-    return ModelRun(0, now, timeframe, horizon, final, threshold, cost, tradable, report)
+    data = datasets[choice["horizon"]]
+    final = next(c for c in fit_candidates(data, choice["horizon"], seed) if c.kind == choice["kind"])
+    report = {"candidates": rows, "selected": choice["kind"], "selected_horizon": choice["horizon"],
+              "rows": {**choice["rows"], "all": len(data)}, "symbols": len(panel), "period": choice["period"],
+              "seconds": round(time.monotonic() - began, 1), "final_params": final.params,
+              "live_weight": LIVE_WEIGHT, "live_min": LIVE_MIN}
+    threshold = cost * (choice["threshold_multiple"] or max(THRESHOLDS))
+    return ModelRun(0, now, timeframe, choice["horizon"], final, threshold, cost, tradable, report)
 
 
 def save(db, run, directory):
@@ -346,6 +390,10 @@ def load_latest(db):
     model_id, trained, timeframe, horizon, threshold, cost, tradable, path, report = row
     return ModelRun(model_id, trained, timeframe, horizon, joblib.load(path), threshold, cost, bool(tradable),
                     json.loads(report))
+
+
+def hold_minutes(run):
+    return run.horizon * TIMEFRAMES[run.timeframe] // 60_000
 
 
 def forecast(db, run, symbols, now):

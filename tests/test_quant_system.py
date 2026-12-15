@@ -74,6 +74,12 @@ class PortfolioTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Settings(max_daily_loss=-.01)
 
+    def test_position_hold_minutes_overrides_settings(self):
+        cfg = Settings(hold_minutes=240, maker_fee=0, taker_fee=0, slippage=0)
+        account = Portfolio(cfg.capital)
+        account.enter("A", 1, 100, 1e9, 0, cfg, "aura_ml", hold_minutes=30)
+        self.assertEqual(account.positions["A"].hold_minutes, 30)
+
     def test_cooldown_blocks_reentry_after_close(self):
         cfg = Settings(cooldown_minutes=30)
         account = Portfolio(cfg.capital)

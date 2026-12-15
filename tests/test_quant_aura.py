@@ -56,9 +56,12 @@ class TrainingTests(unittest.TestCase):
 
     def test_train_save_forecast_and_resolve(self):
         with closing_db(self.path) as db:
-            run = aura.train(db, self.now, horizon=6, days=3)
+            run = aura.train(db, self.now, horizons=(3, 6), days=3, minimum_turnover=0)
             self.assertIn(run.report["selected"], {c["kind"] for c in run.report["candidates"]})
-            self.assertEqual(len(run.report["candidates"]), 5)
+            self.assertEqual(len(run.report["candidates"]), 10)
+            self.assertIn(run.horizon, (3, 6))
+            best = max(run.report["candidates"], key=lambda c: c["selection_score"])
+            self.assertEqual((best["kind"], best["horizon"]), (run.forecaster.kind, run.horizon))
             run = aura.save(db, run, Path(self.temp.name) / "models")
             loaded = aura.load_latest(db)
             self.assertEqual((loaded.model_id, loaded.forecaster.kind), (run.model_id, run.forecaster.kind))

@@ -251,8 +251,9 @@ class MarketPipeline:
     def _train(self, now):
         def report(message):
             self.model_status["message"] = message
+        _, _, risk = self.logic()
         with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            run = aura.train(db, now, progress=report)
+            run = aura.train(db, now, progress=report, minimum_turnover=risk.minimum_turnover)
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             return aura.save(db, run, self.model_dir)
 
@@ -279,7 +280,7 @@ class MarketPipeline:
                     self.funnel.aura = run
                     self.funnel.evaluated = {}
                     self.model_status.update(state="ready", finished_ms=utc_ms(),
-                                             message=f"모델 #{run.model_id} {run.forecaster.kind} · {run.report['seconds']}초")
+                                             message=f"모델 #{run.model_id} {run.forecaster.kind} · {run.horizon}봉 · {run.report['seconds']}초")
                 run = self.funnel.aura
                 if run is not None and strategy == "aura_ml" and self.funnel.aura_key and self.funnel.aura_key != recorded:
                     recorded = self.funnel.aura_key

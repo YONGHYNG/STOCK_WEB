@@ -30,8 +30,42 @@ def initialize(db, settings, stamp):
         db.execute("INSERT OR IGNORE INTO quant_paper_state VALUES (1, ?, ?, '{}', ?, '{}')",
                    (json.dumps(asdict(cfg)), json.dumps(asdict(Portfolio(cfg.capital))), stamp))
         saved, = db.execute("SELECT settings FROM quant_paper_state WHERE id=1").fetchone()
-        if settings and json.loads(saved) != asdict(cfg):
+        # Fields added after the account was created take their defaults on both sides.
+        if settings and asdict(Settings(**json.loads(saved))) != asdict(cfg):
             raise ValueError("Paper settings differ from the saved account. Use the original settings or a separate DB.")
+
+
+ARCHIVE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS quant_paper_accounts (
+    account_id INTEGER PRIMARY KEY, archived_ms INTEGER NOT NULL, settings TEXT NOT NULL, state TEXT NOT NULL,
+    trades INTEGER NOT NULL, realized_pnl REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quant_paper_trades_archive (
+    account_id INTEGER NOT NULL, id INTEGER NOT NULL, symbol TEXT NOT NULL, strategy TEXT NOT NULL,
+    closed_ms INTEGER NOT NULL, pnl REAL NOT NULL, trade TEXT NOT NULL, PRIMARY KEY (account_id, id)
+);
+"""
+
+
+def reset(db, now, settings=None):
+    """Archive the current account and its trades, then open a flat account. Refuses while positions are open."""
+    db.executescript(ARCHIVE_SCHEMA)
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        saved, state = db.execute("SELECT settings,state FROM quant_paper_state WHERE id=1").fetchone()
+        if json.loads(state)["positions"]:
+            raise ValueError("Close open positions before starting a new paper account")
+        count, realized = db.execute("SELECT COUNT(*),COALESCE(SUM(pnl),0) FROM quant_paper_trades").fetchone()
+        account_id = db.execute(
+            "INSERT INTO quant_paper_accounts (archived_ms,settings,state,trades,realized_pnl) VALUES (?,?,?,?,?)",
+            (now, saved, state, count, realized)).lastrowid
+        db.execute("INSERT INTO quant_paper_trades_archive SELECT ?,id,symbol,strategy,closed_ms,pnl,trade "
+                   "FROM quant_paper_trades", (account_id,))
+        db.execute("DELETE FROM quant_paper_trades")
+        cfg = Settings(**(settings if settings is not None else {}))
+        db.execute("UPDATE quant_paper_state SET settings=?,state=?,tickers='{}',funding_through=?,signals='{}' WHERE id=1",
+                   (json.dumps(asdict(cfg)), json.dumps(asdict(Portfolio(cfg.capital))), now))
+    return account_id, cfg
 
 
 def _load(db):
@@ -123,9 +157,8 @@ def cycle(db, candidates, now, *, stop=None, missing_quote_fallback=True):
             if s in account.positions:
                 p = account.positions[s]
                 exit_at = risk_exit(p, quote, quote, quote, cfg)
-                exit_signal = row.get("strategy") == p.strategy and (
-                    side == -p.side or (not side and row["reason"] == "entry conditions unmet")
-                )
+                exit_signal = row.get("strategy") == p.strategy and (side == -p.side or (
+                    cfg.exit_on_neutral and not side and row["reason"] == "entry conditions unmet"))
                 reason = (exit_at[1] if exit_at else "emergency" if account.halted else "unlisted"
                           if row["reason"] == "unlisted" else "daily_loss" if daily_locked else "timeout"
                           if ts - p.opened >= cfg.hold_minutes * 60_000 else "signal" if exit_signal else None)
@@ -176,5 +209,5 @@ def report(db):
     return {"equity": account.equity(), "cash": account.cash, "halted": account.halted,
             "net_pnl": account.equity() - cfg.capital, "realized_pnl": realized,
             "unrealized_pnl": account.equity() - account.cash,
-            "daily_locked": account.daily_locked, "settings": asdict(cfg),
+            "daily_locked": account.daily_locked, "day_equity": account.day_equity, "settings": asdict(cfg),
             "positions": positions, "pnl": groups, "journal": journal}

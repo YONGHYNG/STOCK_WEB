@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS quant_feed_status (
 CREATE TABLE IF NOT EXISTS quant_pipeline_settings (
     id INTEGER PRIMARY KEY CHECK(id=1), configuration TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS quant_strategy_selection (
+    id INTEGER PRIMARY KEY CHECK(id=1), strategy TEXT NOT NULL, timeframe TEXT NOT NULL, updated_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS fills (
     symbol TEXT NOT NULL, trade_id TEXT NOT NULL, timestamp INTEGER NOT NULL,
     side TEXT NOT NULL, price REAL NOT NULL, size_base REAL NOT NULL,

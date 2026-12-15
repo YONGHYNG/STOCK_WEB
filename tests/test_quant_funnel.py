@@ -70,11 +70,11 @@ class FunnelTests(unittest.TestCase):
 
     def test_incremental_bar_matches_batch_indicators(self):
         engine = Funnel()
-        engine.technical(self.db,"TEST0USDT","5m",self.now,False)
+        engine.technical(self.db,"TEST0USDT","5m",self.now,96)
         with self.db:
             self.db.execute("INSERT INTO candles VALUES ('TEST0USDT','5m',?,90,92,89,91,103,9373)",(self.now,))
         after = self.now+300_000
-        actual = engine.technical(self.db,"TEST0USDT","5m",after,False)
+        actual = engine.technical(self.db,"TEST0USDT","5m",after,96)
         expected = candle_window(self.db,"TEST0USDT","5m",after-96*300_000,after)
         self.assertEqual(engine.series_appends,1)
         keys = [col for col in expected.columns if col not in CANDLE_COLUMNS]

@@ -4,6 +4,7 @@ import argparse
 import json
 import sqlite3
 from contextlib import asynccontextmanager, closing
+from dataclasses import asdict
 from pathlib import Path
 
 import uvicorn
@@ -14,7 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from backend.config import DATA_DIR
 from backend.quant.backtest import Settings
 from backend.quant.collector import utc_ms
-from backend.quant.paper import cycle, initialize, report
+from backend.quant.paper import cycle, initialize, report, reset
 from backend.quant.public_api import TIMEFRAMES
 from backend.quant.research import compare
 from backend.quant.funnel import PipelineSettings
@@ -22,10 +23,13 @@ from backend.quant.pipeline import MarketPipeline
 from backend.quant.scanner import FORMULAS
 from backend.quant.storage import connect
 from backend.quant.strategies import STRATEGIES
+
+DEFAULT_STRATEGY = "trend_pullback"
 from backend.quant.terminal_data import account_summary, instrument, inventory
 
 
-def create_app(db_path, timeframe="5m", strategy="momentum", interval=None, paper_settings=None, auto_collect=False):
+def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None, paper_settings=None, auto_collect=False,
+               remember_selection=True):
     db_path = db_path.resolve()
     cfg = Settings(**(paper_settings or {}))
     enabled = paper_settings is not None
@@ -35,8 +39,12 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=None, pape
 
     @asynccontextmanager
     async def lifespan(_app):
-        nonlocal cfg
+        nonlocal cfg, strategy, timeframe
         with connect(db_path) as db:
+            # The last strategy chosen on screen survives restarts unless the caller pins one explicitly.
+            chosen = db.execute("SELECT strategy,timeframe FROM quant_strategy_selection WHERE id=1").fetchone()
+            if remember_selection and chosen and chosen[0] in FORMULAS and chosen[1] in TIMEFRAMES:
+                strategy, timeframe = chosen
             if enabled:
                 initialize(db, paper_settings, utc_ms())
                 settings, = db.execute("SELECT settings FROM quant_paper_state WHERE id=1").fetchone()
@@ -112,7 +120,9 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=None, pape
     @app.get("/terminal/strategies")
     def terminal_strategies():
         return {"rules": FORMULAS, "active": strategy, "timeframe": timeframe, "paper": enabled,
-                "max_hold": cfg.hold_minutes, "stop": cfg.stop, "take": cfg.take}
+                "max_hold": cfg.hold_minutes, "stop": cfg.stop, "take": cfg.take,
+                "cooldown": cfg.cooldown_minutes, "exit_on_neutral": cfg.exit_on_neutral,
+                "backtest": [name for name in STRATEGIES], "default": DEFAULT_STRATEGY}
 
     @app.post("/terminal/strategy")
     def terminal_strategy(request: Request, name: str, frame: str):
@@ -122,6 +132,8 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=None, pape
         if name not in FORMULAS or frame not in TIMEFRAMES:
             raise HTTPException(422, "Unsupported strategy or timeframe")
         strategy, timeframe = name, frame
+        with closing(sqlite3.connect(db_path, timeout=15)) as db, db:
+            db.execute("INSERT OR REPLACE INTO quant_strategy_selection VALUES (1,?,?,?)", (name, frame, utc_ms()))
         return {"active": strategy, "timeframe": timeframe, "effective": "next_scan"}
 
     @app.get("/terminal/backtest")
@@ -157,6 +169,23 @@ def create_app(db_path, timeframe="5m", strategy="momentum", interval=None, pape
         runtime.configure(options)
         return runtime.metrics()
 
+    @app.post("/paper/reset")
+    def paper_reset(request: Request):
+        nonlocal cfg
+        if not enabled:
+            raise HTTPException(409, "Paper mode disabled")
+        if request.headers.get("X-Quant-Action") != "paper-control":
+            raise HTTPException(403, "Missing paper control header")
+        if runtime.held:
+            raise HTTPException(409, "보유 포지션이 있습니다. 비상 정지로 먼저 정리하세요.")
+        try:
+            with closing(sqlite3.connect(db_path, timeout=15)) as db:
+                account_id, cfg = reset(db, utc_ms(), paper_settings or None)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        runtime.held = {}
+        return {"archived_account": account_id, "settings": asdict(cfg)}
+
     @app.post("/paper/halt")
     def halt(request: Request, enabled_stop: bool = True):
         if not enabled:
@@ -179,7 +208,8 @@ def main():
     parser = argparse.ArgumentParser(description="Run the local research dashboard")
     parser.add_argument("--db", type=Path, default=DATA_DIR / "quant_market.db")
     parser.add_argument("--timeframe", choices=TIMEFRAMES, default="5m")
-    parser.add_argument("--strategy", choices=[s for s in STRATEGIES if s != "pair"], default="momentum")
+    parser.add_argument("--strategy", choices=[s for s in STRATEGIES if s != "pair"],
+                        help=f"Pin the scan strategy (default: last choice on screen, else {DEFAULT_STRATEGY})")
     parser.add_argument("--interval", type=int)
     parser.add_argument("--port", type=int, default=8010)
     parser.add_argument("--paper", action="store_true")
@@ -189,8 +219,9 @@ def main():
     if (args.interval is not None and not 5 <= args.interval <= 300) or not 1 <= args.port <= 65535:
         parser.error("Require --interval in 5–300 and a valid port")
     options = json.loads(args.settings.read_text(encoding="utf-8")) if args.settings else {}
-    app = create_app(args.db, args.timeframe, args.strategy, args.interval, options if args.paper else None,
-                     auto_collect=args.collect)
+    app = create_app(args.db, args.timeframe, args.strategy or DEFAULT_STRATEGY, args.interval,
+                     options if args.paper else None, auto_collect=args.collect,
+                     remember_selection=args.strategy is None)
     uvicorn.run(app, host="127.0.0.1", port=args.port)
 
 

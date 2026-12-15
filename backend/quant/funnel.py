@@ -9,7 +9,7 @@ from backend.quant.features import append_confirmed, calculate_candle_window, in
 from backend.quant.models import direction_study
 from backend.quant.public_api import DAY_MS, TIMEFRAMES
 from backend.quant.scanner import numeric
-from backend.quant.strategies import RULES, regime_switch
+from backend.quant.strategies import RULES, regime_switch, warmup
 
 
 @dataclass(frozen=True)
@@ -83,17 +83,18 @@ class Funnel:
         self.series_rebuilds = 0
         self.position_decisions = {}
 
-    def technical(self, db, symbol, frame, now, include_model):
+    def technical(self, db, symbol, frame, now, bars):
+        """Cached confirmed-candle window with at least `bars` candles after the indicator warm-up."""
         step = TIMEFRAMES[frame]
         end = now // step * step
-        start = ((end - (900 if include_model else 96)*step - 34*step)//DAY_MS)*DAY_MS
+        start = ((end - bars*step - 34*step)//DAY_MS)*DAY_MS
         first, latest, count = db.execute(
             "SELECT MIN(timestamp),MAX(timestamp),COUNT(*) FROM candles "
             "WHERE symbol=? AND timeframe=? AND timestamp>=? AND timestamp<?", (symbol,frame,start,end)
         ).fetchone()
         if latest is None:
             return None
-        key = (symbol,frame,include_model)
+        key = (symbol,frame,bars)
         entry = self.tech.get(key)
         if entry and entry[:4] == (start,first,latest,count):
             return entry[4]
@@ -127,7 +128,7 @@ class Funnel:
             return
         start = int(data.timestamp.iloc[0])//DAY_MS*DAY_MS
         key = (symbol,frame,strategy)
-        start_ms = latest - (900 if strategy in {"probability","regime_switch"} else 96)*step
+        start_ms = latest - warmup(strategy)*step
         # The auxiliary model can use a larger candle window without changing the selected rule's input.
         inspection = (latest,len(data),start)
         observed = tuple(db.execute(
@@ -184,6 +185,9 @@ class Funnel:
             row.update(direction="LONG" if signal>0 else "SHORT",reason=f"{strategy} entry conditions met")
             if strategy == "momentum":
                 row["decision_detail"] = f"ROC {row['roc12']:+.2%}"
+            elif strategy == "trend_pullback" and row.get("zscore") is not None:
+                trend = "상승추세 눌림" if signal > 0 else "하락추세 반등"
+                row["decision_detail"] = f"{trend} · Z {row['zscore']:+.2f}"
         else:
             row["reason"] = "entry conditions unmet"
 
@@ -210,13 +214,13 @@ class Funnel:
             self.candidate_details = {}
             self.strategy_matches = set()
             for symbol in set(self.first)|set(held):
-                data = self.technical(db,symbol,timeframe,now,False)
+                data = self.technical(db,symbol,timeframe,now,96 if strategy in PRECISE_RULES else warmup(strategy))
                 if data is None or now-data.available_ms.iloc[-1]>=TIMEFRAMES[timeframe]*2:
                     continue
                 cache = self.evaluated.get((symbol,timeframe,strategy))
                 if cache is None or cache[0] is not data:
                     last = data.iloc[-1]
-                    rule_frame = data.loc[data.timestamp>=last.available_ms-96*TIMEFRAMES[timeframe]]
+                    rule_frame = data.loc[data.timestamp>=last.available_ms-warmup(strategy)*TIMEFRAMES[timeframe]]
                     signal = None if strategy in PRECISE_RULES else numeric(RULES[strategy](rule_frame).iloc[-1])
                     volatility = rule_frame.log_return.rolling(20).std()
                     median = volatility.shift().rolling(40,min_periods=30).median().iloc[-1]
@@ -252,7 +256,8 @@ class Funnel:
                     continue
                 row = rows[symbol].copy()
                 row["stage"] = 3 if symbol in self.precise else row["stage"]
-                data = self.technical(db,symbol,timeframe,now,symbol in self.precise or strategy in PRECISE_RULES)
+                model = symbol in self.precise or strategy in PRECISE_RULES
+                data = self.technical(db,symbol,timeframe,now,max(900 if model else 96,warmup(strategy)))
                 self.precision(db,row,data,now,timeframe,strategy,settings)
                 self.position_decisions[symbol] = {key: row[key] for key in (
                     "direction","reason","p_up","p_down","expected_return","cvd","oi_change","imbalance","regime","stage")}
@@ -277,7 +282,7 @@ class Funnel:
                 row["candidate_rank"] = index
         coarse_scope = self.first.keys() | held.keys()
         precise_scope = self.precise.keys() | held.keys()
-        self.tech = {k:v for k,v in self.tech.items() if k[1]==timeframe and k[0] in (precise_scope if k[2] else coarse_scope)}
+        self.tech = {k:v for k,v in self.tech.items() if k[1]==timeframe and k[0] in (precise_scope if k[2]>=900 else coarse_scope)}
         self.deep = {k:v for k,v in self.deep.items() if k[1:]==(timeframe,strategy) and k[0] in precise_scope}
         self.evaluated = {k:v for k,v in self.evaluated.items() if k[1:]==(timeframe,strategy) and k[0] in coarse_scope}
         self.models = {k:v for k,v in self.models.items() if k[1]==timeframe and k[0] in precise_scope}

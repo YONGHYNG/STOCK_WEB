@@ -10,14 +10,14 @@ import pandas as pd
 import requests
 import uvicorn
 
-from backend.quant.backtest import Settings, run
+from backend.quant.backtest import Portfolio, Settings, run
 from backend.quant.dashboard import create_app
 from backend.quant.models import (arima_forecast, direction_study, filtered_hmm_states, fit_hmm,
                                   fit_ou, garch_volatility, kalman_trend, monte_carlo)
-from backend.quant.paper import cycle, initialize, report
+from backend.quant.paper import cycle, initialize, report, reset
 from backend.quant.research import compare, universe_eligibility
 from backend.quant.storage import connect, save_universe
-from backend.quant.strategies import STRATEGIES
+from backend.quant.strategies import RULES, STRATEGIES
 
 
 def bars():
@@ -43,7 +43,7 @@ class PortfolioTests(unittest.TestCase):
     def test_limit_uses_maker_fee_and_stop_precedes_take(self):
         frame = bars()
         frame.loc[1, ["open", "high", "low"]] = [100, 115, 90]
-        cfg = Settings(order_type="limit", limit_offset=0, slippage=0, maker_fee=.001, taker_fee=.002)
+        cfg = Settings(order_type="limit", limit_offset=0, slippage=0, maker_fee=.001, taker_fee=.002, stop=.015)
         _, trades = run({"A": frame}, {"A": pd.Series([1, 0, 0])}, cfg)
         self.assertEqual(trades[0]["reason"], "stop")
         self.assertAlmostEqual(trades[0]["fees"], 2 + 20 * 98.5 * .002)
@@ -53,6 +53,36 @@ class PortfolioTests(unittest.TestCase):
         _, trades = run({"A": bars(), "B": bars()}, {"A": pd.Series([1, 0, 0]), "B": pd.Series([-1, 0, 0])},
                         cfg, strategy="pair")
         self.assertEqual(trades, [])
+
+    def test_neutral_signal_holds_unless_configured(self):
+        free = dict(maker_fee=0, taker_fee=0, slippage=0)
+        _, held = run({"A": bars()}, {"A": pd.Series([1, 0, 0])}, Settings(**free))
+        self.assertEqual(held[0]["reason"], "end")
+        _, exited = run({"A": bars()}, {"A": pd.Series([1, 0, 0])}, Settings(exit_on_neutral=True, **free))
+        self.assertEqual(exited[0]["reason"], "signal")
+        _, reversed_ = run({"A": bars()}, {"A": pd.Series([1, -1, float("nan")])}, Settings(**free))
+        self.assertEqual(reversed_[0]["reason"], "signal")
+
+    def test_cooldown_blocks_reentry_after_close(self):
+        cfg = Settings(cooldown_minutes=30)
+        account = Portfolio(cfg.capital)
+        self.assertEqual(account.enter("A", 1, 100, 1e9, 0, cfg, "x"), "opened")
+        account.close("A", 100, 60_000, "stop", cfg)
+        self.assertEqual(account.enter("A", 1, 100, 1e9, 60_000 + 29 * 60_000, cfg, "x"), "cooldown")
+        self.assertEqual(account.enter("A", 1, 100, 1e9, 60_000 + 30 * 60_000, cfg, "x"), "opened")
+
+    def test_trend_pullback_needs_trend_and_pullback(self):
+        n = 400
+        close = pd.Series(np.linspace(100, 140, n))
+        close.iloc[-2] -= 2  # one pullback candle against the uptrend
+        frame = pd.DataFrame({"close": close, "open": close - .05})
+        frame["ema20"] = frame.close.ewm(span=20, adjust=False, min_periods=20).mean()
+        mean, std = frame.close.rolling(20).mean(), frame.close.rolling(20).std()
+        frame["price_z20"] = (frame.close - mean) / std
+        signal = RULES["trend_pullback"](frame)
+        self.assertTrue(signal.iloc[:199].isna().all())
+        self.assertEqual(signal.iloc[-2], 1)
+        self.assertFalse((signal == -1).any())
 
 
 class SystemTests(unittest.TestCase):
@@ -95,8 +125,26 @@ class SystemTests(unittest.TestCase):
         self.assertAlmostEqual(saved["net_pnl"], saved["realized_pnl"])
         self.assertEqual(saved["unrealized_pnl"], 0)
 
+    def test_reset_archives_account_and_refuses_open_positions(self):
+        initialize(self.db, {}, 1_000)
+        with self.db:
+            self.db.execute("INSERT INTO quant_paper_trades (symbol,strategy,closed_ms,pnl,trade) VALUES "
+                            "('A','momentum',2000,-5,'{}')")
+        account_id, cfg = reset(self.db, 3_000)
+        self.assertEqual(cfg.stop, Settings().stop)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM quant_paper_trades").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT trades,realized_pnl FROM quant_paper_accounts WHERE account_id=?",
+                                         (account_id,)).fetchone(), (1, -5))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM quant_paper_trades_archive").fetchone()[0], 1)
+        self.assertAlmostEqual(report(self.db)["equity"], cfg.capital)
+        buy = dict(symbol="A", timestamp=4_000, price=100, bid=99.99, ask=100.01, available_ms=4_000,
+                   turnover=10_000_000, direction="LONG", spread_bps=2, strategy="momentum", reason="signal")
+        cycle(self.db, [buy], 4_000)
+        with self.assertRaises(ValueError):
+            reset(self.db, 5_000)
+
     def test_dashboard_http_and_control(self):
-        app = create_app(self.path, paper_settings={})
+        app = create_app(self.path, strategy="momentum", paper_settings={})
         with socket.socket() as listener, requests.Session() as client:
             listener.bind(("127.0.0.1", 0))
             base = f"http://127.0.0.1:{listener.getsockname()[1]}"

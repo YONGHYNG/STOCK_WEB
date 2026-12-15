@@ -106,6 +106,19 @@ def regime_switch(f, train_size=300, block=60):
     return momentum(f).where(states == "high_volatility", mean_reversion(f)).where(states.notna()), states
 
 
+def trend_pullback(f, pullback=1.0):
+    """Trade with the EMA20>EMA50>EMA200 trend after a pullback candle closes back in the trend direction."""
+    ema50 = f.close.ewm(span=50, adjust=False, min_periods=50).mean()
+    ema200 = f.close.ewm(span=200, adjust=False, min_periods=200).mean()
+    up = (f.ema20 > ema50) & (ema50 > ema200)
+    down = (f.ema20 < ema50) & (ema50 < ema200)
+    signal = target(up & (f.price_z20 < -pullback) & (f.close > f.open),
+                    down & (f.price_z20 > pullback) & (f.close < f.open),
+                    ema200.notna() & f.ema20.notna() & f.price_z20.notna())
+    # Outside a setup the rule holds (NaN) instead of requesting an exit; a reversal emits the opposite side.
+    return signal.where(signal != 0)
+
+
 def pair_signals(left, right, hedge_window=60, z_window=30, threshold=2):
     aligned = left.set_index("timestamp").close.to_frame("left").join(
         right.set_index("timestamp").close.rename("right"), how="inner")
@@ -123,5 +136,12 @@ RULES = {
     "ma_cross": crossovers, "volume_breakout": volume_breakout, "mean_reversion": mean_reversion,
     "momentum": momentum, "vwap": vwap, "bollinger": bollinger, "rsi_divergence": rsi_divergence,
     "orderflow": orderflow, "open_interest": open_interest, "liquidations": liquidations,
+    "trend_pullback": trend_pullback,
 }
 STRATEGIES = (*RULES, "pair", "probability", "regime_switch")
+# Confirmed candles each rule needs before its newest value is defined (EMA200 needs about 400 to settle).
+WARMUP = {"probability": 900, "regime_switch": 900, "trend_pullback": 400}
+
+
+def warmup(strategy):
+    return WARMUP.get(strategy, 96)

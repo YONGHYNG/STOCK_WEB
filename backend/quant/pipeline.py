@@ -19,6 +19,7 @@ from backend.quant.paper import cycle, positions_open
 from backend.quant.pipeline_stream import stream_shortlist
 from backend.quant.public_api import DAY_MS, TIMEFRAMES, PublicAPI
 from backend.quant.storage import persist_tickers, prune, save_universe, ticker_values
+from backend.quant.strategies import warmup
 from backend.quant.terminal_data import enrich_changes
 
 
@@ -197,7 +198,8 @@ class MarketPipeline:
                 first = [*self.funnel.first,*self.held]
                 precise = set(self.funnel.precise)
                 candidates = list(dict.fromkeys([*self.held,*self.funnel.precise,*first]))[:limit.first_limit+len(self.held)]
-                jobs = [(s,frame,900 if s in precise else 120) for s in candidates]
+                depth = warmup(strategy)+24
+                jobs = [(s,frame,max(900 if s in precise else 120,depth)) for s in candidates]
                 jobs.extend((s,other,30) for s in candidates if s in precise or s in self.held
                             for other in TIMEFRAMES if other!=frame)
                 if not jobs:

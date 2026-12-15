@@ -17,9 +17,9 @@ class Settings:
     max_exposure: float = 0.80
     max_positions: int = 5
     max_daily_loss: float = 0.03
-    stop: float = 0.015
-    take: float = 0.03
-    hold_minutes: int = 120
+    stop: float = 0.02
+    take: float = 0.04
+    hold_minutes: int = 240
     maker_fee: float = 0.0004
     taker_fee: float = 0.0006
     slippage: float = 0.0005
@@ -30,6 +30,9 @@ class Settings:
     max_correlation: float = 0.80
     minimum_turnover: float = 1_000_000
     max_spread_bps: float = 20
+    # A neutral rule value keeps the position; only the opposite signal, risk limits or time close it.
+    exit_on_neutral: bool = False
+    cooldown_minutes: int = 0
 
     def __post_init__(self):
         if any(not isfinite(value) for value in asdict(self).values() if isinstance(value, (int, float))):
@@ -48,6 +51,8 @@ class Settings:
             raise ValueError("Fees and slippage must be in [0, 1)")
         if self.minimum_turnover < 0 or self.max_spread_bps <= 0:
             raise ValueError("Invalid liquidity filters")
+        if not isinstance(self.exit_on_neutral, bool) or not 0 <= self.cooldown_minutes <= 1440:
+            raise ValueError("Invalid exit rule or cooldown (0–1440 minutes)")
 
 
 @dataclass
@@ -71,6 +76,7 @@ class Portfolio:
     day_equity: float = 0
     halted: bool = False
     daily_locked: bool = False
+    closed_at: dict[str, int] = field(default_factory=dict)
 
     def equity(self):
         return self.cash + sum(
@@ -90,6 +96,7 @@ class Portfolio:
             self.day = stamp // DAY_MS
             self.day_equity = self.equity()
             self.daily_locked = False
+            self.closed_at = {s: t for s, t in self.closed_at.items() if stamp - t < DAY_MS}
 
     def check_daily_limit(self, cfg):
         if self.equity() <= self.day_equity * (1 - cfg.max_daily_loss):
@@ -98,6 +105,7 @@ class Portfolio:
 
     def close(self, symbol, price, stamp, reason, cfg, spread_bps=0):
         p = self.positions.pop(symbol)
+        self.closed_at[symbol] = stamp
         raw = price
         price = max(raw * 1e-9, raw * (1 - p.side * (cfg.slippage + spread_bps / 20_000)))
         fee = p.qty * price * cfg.taker_fee
@@ -116,6 +124,8 @@ class Portfolio:
             return "halted"
         if symbol in self.positions:
             return "held"
+        if stamp - self.closed_at.get(symbol, stamp - 10**15) < cfg.cooldown_minutes * 60_000:
+            return "cooldown"
         if len(self.positions) >= cfg.max_positions:
             return "position_limit"
         if equity <= 0 or self.check_daily_limit(cfg):
@@ -160,6 +170,10 @@ def risk_exit(position, opening, low, high, cfg):
     return None
 
 
+def exit_signal(action, position, cfg):
+    return action == -position.side or (cfg.exit_on_neutral and action == 0)
+
+
 def run(frames, signals, cfg=Settings(), *, funding=(), eligible=None, strategy="research"):
     """Simulate one shared portfolio. Signals are indexed like their source frames."""
     account = Portfolio(cfg.capital)
@@ -199,9 +213,9 @@ def run(frames, signals, cfg=Settings(), *, funding=(), eligible=None, strategy=
                 gap = risk_exit(p, bar.open, bar.open, bar.open, cfg)
                 if gap:
                     account.close(symbol, gap[0], stamp, gap[1], cfg, spread)
-                elif daily_locked or not listed or stamp - p.opened >= cfg.hold_minutes * 60_000 or action in (0, -p.side):
+                elif daily_locked or not listed or stamp - p.opened >= cfg.hold_minutes * 60_000 or exit_signal(action, p, cfg):
                     reason = ("daily_loss" if daily_locked else "unlisted" if not listed else
-                              "signal" if action in (0, -p.side) else "timeout")
+                              "signal" if exit_signal(action, p, cfg) else "timeout")
                     account.close(symbol, bar.open, stamp, reason, cfg, spread)
             if action in (-1, 1) and listed and spread <= cfg.max_spread_bps and (
                 order[4] is None or order[4] >= cfg.minimum_turnover

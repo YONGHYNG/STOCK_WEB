@@ -7,7 +7,7 @@ import pandas as pd
 from backend.quant.backtest import Settings
 from backend.quant.public_api import TIMEFRAMES
 from backend.quant.research import research_frame
-from backend.quant.strategies import RULES, probability, regime_switch
+from backend.quant.strategies import RULES, probability, regime_switch, warmup
 
 FORMULAS = {
     "ema_cross": "EMA₁₀ > EMA₃₀ → LONG · EMA₁₀ < EMA₃₀ → SHORT",
@@ -24,6 +24,7 @@ FORMULAS = {
     "liquidations": "한쪽 청산량이 반대쪽의 2배를 넘으면 청산 방향에 역행",
     "probability": "표본 외 검증 통과 후 확률 ≥ 55% 및 순기대수익 > 0",
     "regime_switch": "HMM 고변동 → ROC 모멘텀 · 저변동 → Z-Score 평균회귀",
+    "trend_pullback": "EMA₂₀ > EMA₅₀ > EMA₂₀₀ 상승추세에서 Z ≤ −1 눌림 후 양봉 → LONG · 하락추세에서 Z ≥ +1 반등 후 음봉 → SHORT",
 }
 
 
@@ -53,7 +54,7 @@ def scan(db, now, *, timeframe="5m", strategy="momentum", settings=Settings(), m
         if turnover is None or turnover < settings.minimum_turnover or spread is None or spread > settings.max_spread_bps:
             item["reason"] = "liquidity or spread filter"
             continue
-        history = 900 if strategy in ("probability", "regime_switch") else 96
+        history = warmup(strategy)
         frame = research_frame(db, symbol, timeframe, now - step * history, now)
         if frame.empty or now - frame.iloc[-1].available_ms >= step * 2:
             item["reason"] = "missing or stale confirmed candle"

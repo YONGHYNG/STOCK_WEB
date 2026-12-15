@@ -108,18 +108,28 @@ def account_summary(db, account, now):
     start = now // DAY_MS * DAY_MS
     trades = db.execute(
         "SELECT pnl,strategy,json_extract(trade,'$.opened'),json_extract(trade,'$.entry'),"
-        "json_extract(trade,'$.qty') FROM quant_paper_trades ORDER BY closed_ms,id"
+        "json_extract(trade,'$.qty'),json_extract(trade,'$.reason'),json_extract(trade,'$.fees'),closed_ms "
+        "FROM quant_paper_trades ORDER BY closed_ms,id"
     ).fetchall()
     capital = account["settings"]["capital"]
     equity = peak = capital
     drawdown = 0.0
     today_entries = sum(p["opened"] >= start for p in account["positions"].values())
     per_strategy = {}
-    for pnl, strategy, opened, entry, qty in trades:
+    by_reason = {}
+    curve = []
+    for pnl, strategy, opened, entry, qty, reason, fees, closed in trades:
         today_entries += opened is not None and opened >= start
         equity += pnl
         peak = max(peak, equity)
         drawdown = max(drawdown, 1 - equity / peak)
+        curve.append((closed, equity))
+        group = by_reason.setdefault(reason or "unknown", {"reason": reason or "unknown", "trades": 0, "wins": 0,
+                                                           "pnl": 0.0, "fees": 0.0})
+        group["trades"] += 1
+        group["wins"] += pnl > 0
+        group["pnl"] += pnl
+        group["fees"] += fees or 0
         summary = per_strategy.setdefault(strategy, {"equity":capital,"peak":capital,"max_drawdown":0,
             "trades":0,"wins":0,"losses":0,"win_sum":0,"loss_sum":0,"returns":0,"return_count":0})
         summary["trades"] += 1
@@ -148,7 +158,13 @@ def account_summary(db, account, now):
     strategy_daily = [{"day": day, "strategy": strategy, "pnl": pnl} for day,strategy,pnl in db.execute(
         "SELECT strftime('%Y-%m-%d',closed_ms / 1000,'unixepoch'),strategy,SUM(pnl) "
         "FROM quant_paper_trades GROUP BY 1,2 ORDER BY 1,2")]
+    stride = max(1, len(curve) // 600)
+    equity_curve = [list(point) for point in curve[::stride]]
+    if curve and equity_curve[-1] != list(curve[-1]):
+        equity_curve.append(list(curve[-1]))
     return {"today_entries": today_entries, "today_realized": today_pnl, "closed_trades": len(trades),
+            "by_reason": sorted(by_reason.values(), key=lambda g: g["pnl"]), "equity_curve": equity_curve,
+            "total_fees": sum(g["fees"] for g in by_reason.values()),
             "win_rate": sum(row[0] > 0 for row in trades) / len(trades) if trades else None,
             "realized_mdd": drawdown if trades else None, "strategy_daily": strategy_daily,
             "strategy_metrics": strategy_metrics}

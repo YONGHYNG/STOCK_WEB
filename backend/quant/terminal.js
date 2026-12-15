@@ -170,7 +170,7 @@ function renderScanner() {
   el('previous').disabled = page === 0; el('next').disabled = first+size >= filtered.length;
 }
 
-const palette = {line:'#25364d', muted:'#8fa2be', blue:'#72c8ff', gold:'#e9be73', up:'#44dba2', down:'#ff7988'};
+const palette = {line:'#2b3838', muted:'#98aca8', blue:'#78c7fc', gold:'#f0c279', up:'#64e0ac', down:'#ff8e99'};
 function canvasPlot(id, series, options = {}) {
   const canvas = el(id);
   if (!canvas.clientWidth || !canvas.clientHeight) return;
@@ -252,19 +252,8 @@ function pnlRows(rows) {
     signed(t.pnl,usd), label(reasons,t.reason), utc(t.closed)]);
 }
 const tradeHeaders = ['종목','방향','전략','순손익 USDT','청산 사유','청산 UTC'];
-function renderDashboard() {
-  const rows = scan.rows, candidates = rows.filter(r => r.direction !== 'WAIT');
-  const analyzed = rows.filter(r => r.available_ms != null).length;
-  const states = rows.map(r => r.regime).filter(Boolean);
-  const highs = states.filter(s => s === 'high_volatility').length;
-  const summary = paper.summary || {}, capital = paper.settings?.capital;
-  const roi = finite(capital) && finite(paper.net_pnl) ? paper.net_pnl / capital : null;
-  const metrics = [['전체 선물',rows.length],['분석 중',analyzed],['LONG',candidates.filter(r => r.direction === 'LONG').length,'gain'],
-    ['SHORT',candidates.filter(r => r.direction === 'SHORT').length,'loss'],['시장 상태',states.length ? highs >= states.length/2 ? '고변동' : '저변동' : '—'],
-    ['오늘 진입',summary.today_entries],['보유 포지션',paper.enabled ? Object.keys(paper.positions || {}).length : null],
-    ['오늘 실현 손익',usd(summary.today_realized),ink(summary.today_realized)],['누적 수익률',pct(roi),ink(roi)],
-    ['승률',pct(summary.win_rate)],['MDD · 실현 기준',pct(summary.realized_mdd),'loss']];
-  const kpis = el('kpis');
+function renderMetrics(id, metrics) {
+  const kpis = el(id);
   if (!kpis.children.length) for (const [key] of metrics) {
     const card = document.createElement('div'), title = document.createElement('span'), value = document.createElement('strong');
     card.className = 'kpi'; title.textContent = key; card.append(title,value); kpis.append(card);
@@ -274,6 +263,28 @@ function renderDashboard() {
     if (item.textContent !== text) item.textContent = text;
     item.className = tone || '';
   });
+}
+function renderDashboard() {
+  const rows = scan.rows, candidates = rows.filter(r => r.direction !== 'WAIT');
+  const analyzed = rows.filter(r => r.available_ms != null).length;
+  const states = rows.map(r => r.regime).filter(Boolean);
+  const highs = states.filter(s => s === 'high_volatility').length;
+  const summary = paper.summary || {}, capital = paper.settings?.capital;
+  const roi = finite(capital) && finite(paper.net_pnl) ? paper.net_pnl / capital : null;
+  const frame = scan.scanned_timeframe || scan.timeframe;
+  const scanStatus = scan.collection?.tickers === 'error' ? '시세 오류'
+    : !rows.length ? '시세 대기' : !analyzed ? '확정 봉 대기' : analyzed + '개 분석';
+  renderMetrics('kpis', [
+    ['오늘 모의 실현 손익 · USDT',usd(summary.today_realized),ink(summary.today_realized)],
+    ['보유 포지션',paper.enabled ? Object.keys(paper.positions || {}).length + '개' : '—'],
+    ['스캐너 상태',scanStatus,scan.collection?.tickers === 'error' ? 'loss' : ''],
+  ]);
+  renderMetrics('market-kpis', [
+    ['전체 선물',rows.length],['분석 종목',analyzed],
+    ['시장 상태',states.length ? highs >= states.length/2 ? '고변동' : '저변동' : '—'],
+    ['오늘 진입',summary.today_entries],['누적 수익률',pct(roi),ink(roi)],
+    ['승률',pct(summary.win_rate)],['MDD · 실현 기준',pct(summary.realized_mdd),'loss'],
+  ]);
   node('overview','Bitget · USDT 무기한 선물 · ' + label(names,scan.scanned_strategy || scan.strategy) + ' · ' + (scan.scanned_timeframe || scan.timeframe || '—'));
   renderPipeline();
   const daily = paper.pnl?.day || [], rules = paper.pnl?.strategy || [];
@@ -302,9 +313,15 @@ function renderDashboard() {
     {values:histogram('atr_pct',[.005,.01,.015,.02,Infinity]),kind:'bar',group:true,shift:.6,color:palette.gold},
   ],{zero:true,labels:['<0.5','0.5–1','1–1.5','1.5–2','≥2']});
   renderBreadth(rows);
-  table('candidates',['종목','방향','현재가','순기대수익','매매 판단 근거'],
-    candidates.slice(0,8).map(r => [r.symbol,direction(r.direction),fmt(r.price),signed(r.expected_return,pct),
-      valueCell(r.decision_detail || label(names,r.strategy),'text')]), {key:c => c[0], action:openInstrument, empty:'진입 조건을 충족한 종목이 없습니다.'});
+  const longs = candidates.filter(row => row.direction === 'LONG').length;
+  const shorts = candidates.filter(row => row.direction === 'SHORT').length;
+  node('candidate-count', 'LONG ' + longs + ' · SHORT ' + shorts +
+    (candidates.length > 8 ? ' · 상위 8개 표시' : ''));
+  table('candidates',['종목 상세','시간봉','방향','현재가','순기대수익','매매 판단 근거'],
+    candidates.slice(0,8).map(r => [r.symbol,frame,direction(r.direction),fmt(r.price),
+      signed(r.expected_return,pct),valueCell(r.decision_detail || label(names,r.strategy),'text')]),
+    {key:cells => cells[0], action:symbol => openInstrument(symbol, scan.scanned_timeframe || scan.timeframe),
+      empty:analyzed ? '진입 조건을 충족한 종목이 없습니다.' : '후보를 표시할 시장 분석 결과를 기다리고 있습니다.'});
   table('recent',tradeHeaders,pnlRows((paper.journal || []).slice(0,8)),{action:openInstrument});
 }
 function renderPipeline() {
@@ -366,8 +383,9 @@ function renderJournal() {
   table('journal-table',tradeHeaders,pnlRows((paper.journal || []).filter(t => t.symbol.includes(term))),{action:openInstrument});
 }
 
-function openInstrument(symbol) {
+function openInstrument(symbol, frame) {
   if (!symbol) return;
+  if (frames.includes(frame)) el('detail-frame').value = frame;
   el('symbol').value = symbol;
   selectedSymbol = symbol;
   chartHover = null;
@@ -555,11 +573,18 @@ function route() {
   const next = viewNames.has(requested) ? requested : 'dashboard';
   if (next === view) return;
   if (view === 'analysis') detailRequest?.abort();
+  const previousView = view;
   view = next;
   for (const section of document.querySelectorAll('.view')) section.hidden = section.id !== view;
   for (const button of document.querySelectorAll('#navigation button')) {
     if (button.dataset.view === view) button.setAttribute('aria-current','page');
     else button.removeAttribute('aria-current');
+  }
+  if (previousView) {
+    const heading = el(view).querySelector('h1');
+    heading.tabIndex = -1;
+    heading.focus({preventScroll:true});
+    window.scrollTo(0,0);
   }
   renderCurrent();
   if (view === 'analysis' && selectedSymbol) loadInstrument();

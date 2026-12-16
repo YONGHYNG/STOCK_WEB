@@ -124,7 +124,7 @@ class Portfolio:
         })
 
     def enter(self, symbol, side, price, liquidity, stamp, cfg, strategy, *, maker=False, spread_bps=0,
-              correlation=None, hold_minutes=0):
+              correlation=None, hold_minutes=0, size_scale=1.0):
         equity = self.equity()
         if self.halted:
             return "halted"
@@ -142,7 +142,8 @@ class Portfolio:
         ):
             return "correlation_limit"
         gross = sum(p.qty * self.marks.get(s, p.price) for s, p in self.positions.items())
-        notional = min(equity * cfg.allocation * cfg.leverage,
+        scale = min(2.0, max(0.25, float(size_scale or 1.0)))
+        notional = min(equity * cfg.allocation * cfg.leverage * scale,
                        equity * min(cfg.leverage, cfg.max_exposure) - gross, liquidity * cfg.participation)
         if notional <= 0 or not isfinite(notional):
             return "exposure_or_liquidity"
@@ -177,6 +178,8 @@ def risk_exit(position, opening, low, high, cfg):
 
 
 def exit_signal(action, position, cfg):
+    if position.hold_minutes:
+        return False  # horizon-planned position: only risk limits and the horizon close it
     return action == -position.side or (cfg.exit_on_neutral and action == 0)
 
 

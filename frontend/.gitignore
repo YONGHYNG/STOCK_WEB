@@ -3,3 +3,4 @@ release/
 
 # Electron Builder temporary output
 *.blockmap
+.claude/settings.local.json

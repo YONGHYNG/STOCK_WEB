@@ -120,6 +120,7 @@ def create_app(db_path, timeframe="5m", strategy=DEFAULT_STRATEGY, interval=None
         model = None if run is None else {
             "model_id": run.model_id, "trained_ms": run.trained_ms, "timeframe": run.timeframe, "horizon": run.horizon,
             "kind": run.forecaster.kind, "threshold": run.threshold, "cost": run.cost, "tradable": run.tradable,
+            "policy": run.policy,
             "report": run.report}
         return {"status": runtime.model_status, "model": model, "live": live, "recent": recent, "history": history,
                 "active": strategy == "aura_ml", "retrain_hours": aura.RETRAIN_HOURS, "require_edge": aura.REQUIRE_EDGE,

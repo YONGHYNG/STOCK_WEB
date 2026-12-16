@@ -36,6 +36,24 @@ class ScoreTests(unittest.TestCase):
         self.assertLess(valid.timestamp.max() + 12 * STEP, test.timestamp.min())
 
 
+class PolicyTests(unittest.TestCase):
+    def test_policy_caps_volatility_and_normalizes_size(self):
+        p = np.array([0.02, -0.02, 0.02, 0.0001])
+        y = np.array([0.01, -0.01, -0.03, 0.01])
+        vol = np.array([0.001, 0.002, 0.05, 0.001])
+        base = {"k": 1, "vol_limit": None, "vol_median": 0.002, "sizing": "equal"}
+        everything = aura.policy_trading(p, y, vol, 0.001, base)
+        self.assertEqual(everything["trades"], 3)
+        capped = aura.policy_trading(p, y, vol, 0.001, {**base, "vol_limit": 0.01})
+        self.assertEqual(capped["trades"], 2)
+        self.assertAlmostEqual(capped["total"], 2 * (0.01 - 0.001))
+        sized = aura.policy_trading(p, y, vol, 0.001, {**base, "sizing": "inverse_vol"})
+        self.assertEqual(sized["trades"], 3)
+        self.assertLess(sized["total"], everything["total"] + 1)  # finite, normalized
+        volatile = aura.policy_trading(p, y, vol, 0.001, {**base, "vol_floor": 0.01})
+        self.assertEqual(volatile["trades"], 1)
+
+
 class TrainingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -67,12 +85,26 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual((loaded.model_id, loaded.forecaster.kind), (run.model_id, run.forecaster.kind))
             forecasts = aura.forecast(db, loaded, ["AUSDT", "BUSDT"], self.now - 20 * STEP)
             self.assertEqual(set(forecasts), {"AUSDT", "BUSDT"})
+            self.assertTrue(all(len(f) == 4 for f in forecasts.values()))
+            self.assertIn(loaded.policy.get("sizing"), aura.SIZINGS)
             aura.record(db, loaded, forecasts)
             self.assertEqual(aura.resolve(db, self.now), 2)
             live = aura.live_report(db, 0)
             self.assertEqual((live["resolved"], live["pending"]), (2, 0))
             stored = db.execute("SELECT realized,score FROM quant_ml_predictions").fetchall()
             self.assertTrue(all(r is not None and 0 <= s <= 1 for r, s in stored))
+
+
+    def test_cli_trained_model_loads_in_another_process(self):
+        import subprocess, sys
+        models = Path(self.temp.name) / "models"
+        done = subprocess.run([sys.executable, "-m", "backend.quant.aura", "--db", str(self.path), "--now", str(self.now),
+                               "--minimum-turnover", "0", "--models", str(models)],
+                              capture_output=True, text=True, encoding="utf-8", timeout=600)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with closing_db(self.path) as db:
+            run = aura.load_latest(db)
+        self.assertEqual(type(run.forecaster).__module__, "backend.quant.aura")
 
 
 def closing_db(path):

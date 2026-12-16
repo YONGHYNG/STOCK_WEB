@@ -157,7 +157,9 @@ def cycle(db, candidates, now, *, stop=None, missing_quote_fallback=True):
             if s in account.positions:
                 p = account.positions[s]
                 exit_at = risk_exit(p, quote, quote, quote, cfg)
-                exit_signal = row.get("strategy") == p.strategy and (side == -p.side or (
+                # Horizon-planned positions (AURA) are evaluated as held for the whole forecast horizon, so a
+                # later forecast does not close them early; stop, take, emergency and the horizon still do.
+                exit_signal = not p.hold_minutes and row.get("strategy") == p.strategy and (side == -p.side or (
                     cfg.exit_on_neutral and not side and row["reason"] == "entry conditions unmet"))
                 reason = (exit_at[1] if exit_at else "emergency" if account.halted else "unlisted"
                           if row["reason"] == "unlisted" else "daily_loss" if daily_locked else "timeout"
@@ -173,7 +175,8 @@ def cycle(db, candidates, now, *, stop=None, missing_quote_fallback=True):
                 notional_cap = (row["turnover"] or 0) / 288
                 decisions[s] = account.enter(s, side, quote, notional_cap, ts, cfg, row["strategy"],
                                              spread_bps=spread, correlation=correlation,
-                                             hold_minutes=row.get("hold_minutes") or 0)
+                                             hold_minutes=row.get("hold_minutes") or 0,
+                                             size_scale=row.get("size_scale") or 1.0)
                 if s in account.positions:
                     used[s] = row["available_ms"]
             elif side:

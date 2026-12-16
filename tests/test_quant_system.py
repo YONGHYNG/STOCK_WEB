@@ -79,6 +79,16 @@ class PortfolioTests(unittest.TestCase):
         account = Portfolio(cfg.capital)
         account.enter("A", 1, 100, 1e9, 0, cfg, "aura_ml", hold_minutes=30)
         self.assertEqual(account.positions["A"].hold_minutes, 30)
+        frame = bars()
+        _, kept = run({"A": frame}, {"A": pd.Series([1, -1, float("nan")])}, cfg)
+        self.assertEqual(kept[0]["reason"], "signal")  # rule positions still exit on the opposite signal
+
+    def test_size_scale_changes_entry_notional(self):
+        cfg = Settings(maker_fee=0, taker_fee=0, slippage=0)
+        small, large = Portfolio(cfg.capital), Portfolio(cfg.capital)
+        small.enter("A", 1, 100, 1e9, 0, cfg, "aura_ml", size_scale=0.5)
+        large.enter("A", 1, 100, 1e9, 0, cfg, "aura_ml", size_scale=5)  # clipped to 2x
+        self.assertAlmostEqual(small.positions["A"].qty * 4, large.positions["A"].qty)
 
     def test_cooldown_blocks_reentry_after_close(self):
         cfg = Settings(cooldown_minutes=30)

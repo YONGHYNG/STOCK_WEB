@@ -108,7 +108,24 @@ class Funnel:
             return None
         if aura.REQUIRE_EDGE and not run.tradable:
             return 0.0
+        if not self.aura_in_band(run, item):
+            return 0.0
         return float(np.sign(item[0])) if abs(item[0]) >= run.threshold else 0.0
+
+    @staticmethod
+    def aura_in_band(run, item):
+        policy = run.policy or {}
+        vol = item[3]
+        if policy.get("vol_limit") is not None and (vol is None or vol > policy["vol_limit"]):
+            return False
+        return policy.get("vol_floor") is None or (vol is not None and vol >= policy["vol_floor"])
+
+    def aura_size(self, symbol):
+        run, item = self.aura, self.aura_forecasts.get(symbol)
+        policy = (run.policy or {}) if run else {}
+        if item is None or policy.get("sizing") != "inverse_vol" or not item[3] or not policy.get("vol_median"):
+            return 1.0
+        return float(aura.size_scale([item[3]], policy["vol_median"], "inverse_vol")[0])
 
     def aura_detail(self, symbol):
         run, item = self.aura, self.aura_forecasts.get(symbol)
@@ -116,6 +133,8 @@ class Funnel:
             return None
         minutes = run.horizon * TIMEFRAMES[run.timeframe] // 60_000
         text = f"AURA 예측 {item[0]:+.2%} / {minutes}분 · 기준 ±{run.threshold:.2%}"
+        if not self.aura_in_band(run, item):
+            text += " · 변동성 조건 밖이라 제외"
         if run.tradable:
             return text
         return text + (" · 검증 미통과로 진입 보류" if aura.REQUIRE_EDGE else " · 검증 순수익 음수(모의 진입 허용)")
@@ -225,6 +244,7 @@ class Funnel:
             row["expected_return"] = numeric(abs(self.aura_forecasts[symbol][0]) - cost) if signal else None
             row["decision_detail"] = self.aura_detail(symbol)
             row["hold_minutes"] = aura.hold_minutes(self.aura)
+            row["size_scale"] = self.aura_size(symbol)
         if signal is None:
             row["reason"] = "insufficient observations or out-of-sample validation"
         elif signal:
@@ -314,6 +334,7 @@ class Funnel:
                     "direction","reason","p_up","p_down","expected_return","cvd","oi_change","imbalance","regime","stage")}
                 self.position_decisions[symbol]["decision_detail"] = row.get("decision_detail")
                 self.position_decisions[symbol]["hold_minutes"] = row.get("hold_minutes")
+                self.position_decisions[symbol]["size_scale"] = row.get("size_scale")
                 if row["direction"] != "WAIT":
                     self.position_decisions[symbol]["available_ms"] = int(data.available_ms.iloc[-1])
             self.precision_ms = (perf_counter()-started)*1000

@@ -161,6 +161,47 @@ def build(panel, horizon, *, labels=True):
     return long[["symbol", "timestamp", *FEATURES, "y"]].replace([np.inf, -np.inf], np.nan)
 
 
+def size_scale(vol, vol_median, sizing):
+    if sizing != "inverse_vol":
+        return np.ones_like(np.asarray(vol, float))
+    vol = np.asarray(vol, float)
+    return np.clip(vol_median / np.where(vol > 0, vol, np.nan), 0.25, 2.0)
+
+
+def policy_trading(p, y, vol, cost, policy):
+    """Net log return of a trade policy on labelled rows: |p| ≥ cost·k, optional volatility cap, optional sizing.
+    Weights are normalized to mean 1 over taken trades so totals compare across sizing rules."""
+    p, y, vol = (np.asarray(a, float) for a in (p, y, vol))
+    take = np.isfinite(p) & np.isfinite(y) & (np.abs(p) >= cost * policy["k"])
+    if policy.get("vol_limit") is not None:
+        take &= np.isfinite(vol) & (vol <= policy["vol_limit"])
+    if policy.get("vol_floor") is not None:
+        take &= np.isfinite(vol) & (vol >= policy["vol_floor"])
+    if not take.any():
+        return {"trades": 0, "mean": None, "win_rate": None, "total": 0.0}
+    weight = np.nan_to_num(size_scale(vol[take], policy.get("vol_median") or 1, policy.get("sizing")), nan=1.0)
+    weight = weight / weight.mean()
+    net = np.sign(p[take]) * y[take] - cost
+    return {"trades": int(take.sum()), "mean": float((weight * net).mean()), "win_rate": float((net > 0).mean()),
+            "total": float((weight * net).sum())}
+
+
+def search_policy(p, rows, train_vol, cost):
+    """Every threshold × volatility cap × sizing on validation rows; the highest total net return wins."""
+    vol_median = float(np.nanmedian(train_vol))
+    best = None
+    for k in THRESHOLDS:
+        for low, high in VOL_BANDS:
+            for sizing in SIZINGS:
+                policy = {"k": k, "vol_band": [low, high], "sizing": sizing, "vol_median": vol_median,
+                          "vol_floor": float(np.nanquantile(train_vol, low)) if low else None,
+                          "vol_limit": float(np.nanquantile(train_vol, high)) if high else None}
+                result = policy_trading(p, rows.y, rows.vol48, cost, policy)
+                if result["trades"] >= MIN_TRADES and (best is None or result["total"] > best[1]["total"]):
+                    best = (policy, result)
+    return best or (None, None)
+
+
 # ── candidates ────────────────────────────────────────────────────────────────
 def best_scale(raw, y, grid=np.geomspace(0.05, 20, 60)):
     """Positive constant c maximizing mean s(c·p, y) (the paper's forecast-scale diagnostic, fitted on training data)."""
@@ -259,7 +300,10 @@ HORIZON = 12
 TRAIN_DAYS = 14
 RETRAIN_HOURS = 3
 MIN_TRADES = 50
-THRESHOLDS = (1, 1.5, 2, 3)   # entry |p| as multiples of the round-trip cost, chosen on validation
+THRESHOLDS = (1, 1.5, 2, 3, 4)  # entry |p| as multiples of the round-trip cost
+# 48-bar volatility band as training quantiles (low, high): all, only the calmer 80%, only the most volatile 40%/20%
+VOL_BANDS = ((None, None), (None, 0.8), (0.6, None), (0.8, None))
+SIZINGS = ("equal", "inverse_vol")  # inverse_vol: size ∝ median volatility / own volatility, clipped 0.25–2
 LIVE_DAYS = 3                 # scoreboard window blended into model selection
 LIVE_MIN = 200                # resolved live forecasts needed before the scoreboard counts
 LIVE_WEIGHT = 0.5
@@ -279,6 +323,7 @@ class ModelRun:
     cost: float
     tradable: bool
     report: dict
+    policy: dict = field(default_factory=dict)
 
 
 def ensure_schema(db):
@@ -328,9 +373,8 @@ def train(db, now, *, timeframe="5m", horizons=HORIZONS, days=TRAIN_DAYS, cost=D
         sigma_v, sigma_t = float(np.std(valid.y)), float(np.std(test.y))
         for c in fit_candidates(train_set, horizon, seed):
             pv, pt = c.predict(valid), c.predict(test)
-            options = [(k, trading(pv, valid.y, cost, cost * k)) for k in THRESHOLDS]
-            options = [o for o in options if o[1]["trades"] >= MIN_TRADES]
-            k, val_trade = max(options, key=lambda o: o[1]["total"]) if options else (None, None)
+            policy, val_trade = search_policy(pv, valid, train_set.vol48.to_numpy(), cost)
+            k = policy["k"] if policy else None
             validation = evaluate(pv, valid.y, sigma_v)
             observed = live.get((c.kind, horizon))
             blended = validation["S"] or 0
@@ -338,8 +382,8 @@ def train(db, now, *, timeframe="5m", horizons=HORIZONS, days=TRAIN_DAYS, cost=D
                 blended = (1 - LIVE_WEIGHT) * blended + LIVE_WEIGHT * observed["S"]
             rows.append({"kind": c.kind, "horizon": horizon, "params": dict(c.params), "valid": validation,
                          "test": evaluate(pt, test.y, sigma_t), "live": observed, "selection_score": blended,
-                         "threshold_multiple": k, "valid_trading": val_trade,
-                         "test_trading": trading(pt, test.y, cost, cost * k) if k else None,
+                         "threshold_multiple": k, "policy": policy, "valid_trading": val_trade,
+                         "test_trading": policy_trading(pt, test.y, test.vol48, cost, policy) if policy else None,
                          "rows": {"train": len(train_set), "valid": len(valid), "test": len(test)},
                          "period": {"from": int(data.timestamp.min()), "to": int(data.timestamp.max()),
                                     "valid_from": int(valid.timestamp.min()), "test_from": int(test.timestamp.min())}})
@@ -354,9 +398,11 @@ def train(db, now, *, timeframe="5m", horizons=HORIZONS, days=TRAIN_DAYS, cost=D
     report = {"candidates": rows, "selected": choice["kind"], "selected_horizon": choice["horizon"],
               "rows": {**choice["rows"], "all": len(data)}, "symbols": len(panel), "period": choice["period"],
               "seconds": round(time.monotonic() - began, 1), "final_params": final.params,
-              "live_weight": LIVE_WEIGHT, "live_min": LIVE_MIN}
+              "live_weight": LIVE_WEIGHT, "live_min": LIVE_MIN, "policy": choice["policy"]}
     threshold = cost * (choice["threshold_multiple"] or max(THRESHOLDS))
-    return ModelRun(0, now, timeframe, choice["horizon"], final, threshold, cost, tradable, report)
+    return ModelRun(0, now, timeframe, choice["horizon"], final, threshold, cost, tradable, report,
+                    choice["policy"] or {"k": max(THRESHOLDS), "vol_band": [None, None], "sizing": "equal", "vol_limit": None,
+                                         "vol_floor": None, "vol_median": None})
 
 
 def save(db, run, directory):
@@ -388,8 +434,9 @@ def load_latest(db):
     if not row or not Path(row[7]).exists():
         return None
     model_id, trained, timeframe, horizon, threshold, cost, tradable, path, report = row
+    report = json.loads(report)
     return ModelRun(model_id, trained, timeframe, horizon, joblib.load(path), threshold, cost, bool(tradable),
-                    json.loads(report))
+                    report, report.get("policy") or {})
 
 
 def hold_minutes(run):
@@ -411,7 +458,8 @@ def forecast(db, run, symbols, now):
     predictions = run.forecaster.predict(rows)
     vwap = {s: float((f.quote_volume / f.volume).iloc[-1]) if f.volume.iloc[-1] else float(f.close.iloc[-1])
             for s, f in panel.items() if len(f) and f.index[-1] == end - step}
-    return {s: (float(p), int(t), vwap.get(s)) for s, t, p in zip(rows.symbol, rows.timestamp, predictions)
+    return {s: (float(p), int(t), vwap.get(s), float(v) if np.isfinite(v) else None)
+            for s, t, p, v in zip(rows.symbol, rows.timestamp, predictions, rows.vol48)
             if np.isfinite(p) and vwap.get(s)}
 
 
@@ -420,7 +468,7 @@ def record(db, run, forecasts):
     horizon_ms = run.horizon * TIMEFRAMES[run.timeframe]
     with db:
         db.executemany("INSERT OR IGNORE INTO quant_ml_predictions (model_id,symbol,decision_ms,horizon_ms,prediction,base_vwap) "
-                       "VALUES (?,?,?,?,?,?)", [(run.model_id, s, t, horizon_ms, p, v) for s, (p, t, v) in forecasts.items()])
+                       "VALUES (?,?,?,?,?,?)", [(run.model_id, s, f[1], horizon_ms, f[0], f[2]) for s, f in forecasts.items()])
 
 
 def resolve(db, now, timeframe="5m"):
@@ -462,3 +510,29 @@ def live_report(db, since):
     return {"all": evaluate(p, y), "resolved": len(rows), "pending": pending,
             "trading": {"signals": int(take.sum()), "mean": float(net.mean()) if take.any() else None,
                         "win_rate": float((net > 0).mean()) if take.any() else None}}
+
+
+def main():
+    import argparse
+    from contextlib import closing
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Train and store the AURA forecaster (used by the dashboard)")
+    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--now", type=int, required=True)
+    parser.add_argument("--minimum-turnover", type=float, default=1_000_000)
+    parser.add_argument("--models", type=Path, required=True)
+    args = parser.parse_args()
+    with closing(sqlite3.connect(f"{args.db.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        run = train(db, args.now, minimum_turnover=args.minimum_turnover,
+                    progress=lambda message: print("PROGRESS " + message, flush=True))
+    with closing(sqlite3.connect(args.db, timeout=30)) as db:
+        run = save(db, run, args.models)
+    print(f"MODEL {run.model_id} {run.forecaster.kind} {run.horizon}", flush=True)
+
+
+if __name__ == "__main__":
+    # Run through the imported module so pickled forecasters reference backend.quant.aura.Forecaster,
+    # not __main__.Forecaster (which the dashboard process could not unpickle).
+    from backend.quant.aura import main as module_main
+    module_main()

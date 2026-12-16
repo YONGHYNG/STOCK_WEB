@@ -677,6 +677,18 @@ async function loadModel() {
   catch (error) { setText('model-candidates', ''); toast('모델 정보를 불러오지 못했습니다: ' + error.message, 'bad'); }
 }
 const sdm = e => e && finite(e.S) ? num(e.S, 1) : '—';
+function policyText(policy) {
+  const [low, high] = policy?.vol_band || [null, null];
+  if (low) return '출렁임 상위 ' + Math.round((1 - low) * 100) + '% 코인만';
+  if (high) return '출렁임 상위 ' + Math.round((1 - high) * 100) + '% 코인 제외';
+  return policy ? '모든 코인' : '—';
+}
+function policyText(policy) {
+  const [low, high] = policy?.vol_band || [null, null];
+  if (low) return '출렁임 상위 ' + Math.round((1 - low) * 100) + '% 코인만';
+  if (high) return '출렁임 상위 ' + Math.round((1 - high) * 100) + '% 코인 제외';
+  return policy ? '모든 코인' : '—';
+}
 function renderModel() {
   const d = modelData; if (!d) return;
   const m = d.model, st = d.status || {}, rep = m?.report || {};
@@ -694,7 +706,8 @@ function renderModel() {
   kpis('model-kpis', m ? [
     ['선택 모델', label(modelKinds, m.kind), '', '모델 #' + m.model_id],
     ['예측·보유 기간', minutes + '분', '', m.horizon + '봉 · 후보 ' + (d.horizons || []).map(h => h * 5 + '분').join('/')],
-    ['진입 기준', '|p| ≥ ' + pct(m.threshold, 2), '', '왕복 비용 ' + pct(m.cost, 2)],
+    ['진입 기준', '|p| ≥ ' + pct(m.threshold, 2), '', '왕복 비용 ' + pct(m.cost, 2) + ' × ' + (m.policy?.k ?? '—')],
+    ['매매 규칙 (자동 선택)', policyText(m.policy), '', m.policy?.sizing === 'inverse_vol' ? '투자 크기: 출렁임에 반비례' : '투자 크기: 동일'],
     ['매매 판정', m.tradable ? '기대수익 양수' : d.require_edge ? '진입 보류' : '진입 중 (기대수익 음수)', m.tradable ? 'gain' : 'loss', '검증·테스트 매매 기준'],
     ['학습 시각', when(m.trained_ms), '', d.retrain_hours + '시간마다 재학습'],
     ['학습 데이터', (rep.symbols ?? '—') + '종목', '', num(rep.rows?.all, 0) + '행 · ' + (rep.seconds ?? '—') + '초'],

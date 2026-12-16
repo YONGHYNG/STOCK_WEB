@@ -94,6 +94,18 @@ class FunnelTests(unittest.TestCase):
         compact = market_observations(self.db,frame,"TEST0USDT","5m",start,self.now,compact=True)
         pd.testing.assert_frame_equal(raw,compact)
 
+    def test_horizon_position_ignores_opposite_forecast_until_horizon(self):
+        initialize(self.db,{},self.now-1000)
+        buy = dict(symbol="TEST4USDT",timestamp=self.now,price=100,bid=99.99,ask=100.01,available_ms=self.now,
+                   turnover=10_000_000,direction="LONG",spread_bps=2,strategy="aura_ml",reason="signal",hold_minutes=30)
+        cycle(self.db,[buy],self.now)
+        flip = dict(buy,direction="SHORT",timestamp=self.now+300_000,available_ms=self.now+300_000)
+        cycle(self.db,[flip],self.now+300_000)
+        self.assertIn("TEST4USDT",report(self.db)["positions"])
+        late = dict(buy,direction="WAIT",timestamp=self.now+31*60_000)
+        cycle(self.db,[late],self.now+31*60_000)
+        self.assertEqual(report(self.db)["journal"][0]["reason"],"timeout")
+
     def test_management_direction_closes_existing_position_only(self):
         initialize(self.db,{},self.now-1000)
         buy = dict(symbol="TEST3USDT",timestamp=self.now,price=100,bid=99.99,ask=100.01,available_ms=self.now,

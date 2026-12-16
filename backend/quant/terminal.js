@@ -683,12 +683,6 @@ function policyText(policy) {
   if (high) return '출렁임 상위 ' + Math.round((1 - high) * 100) + '% 코인 제외';
   return policy ? '모든 코인' : '—';
 }
-function policyText(policy) {
-  const [low, high] = policy?.vol_band || [null, null];
-  if (low) return '출렁임 상위 ' + Math.round((1 - low) * 100) + '% 코인만';
-  if (high) return '출렁임 상위 ' + Math.round((1 - high) * 100) + '% 코인 제외';
-  return policy ? '모든 코인' : '—';
-}
 function renderModel() {
   const d = modelData; if (!d) return;
   const m = d.model, st = d.status || {}, rep = m?.report || {};
